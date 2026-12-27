@@ -3,7 +3,7 @@ import CoreLocation
 
 /// The main entry point for the ActiveTransit framework.
 /// Provides a high-level API for finding the optimal boarding stop.
-public final class ActiveTransitRouter {
+public final class ActiveTransitRouter: Sendable {
     private let networkClient: EnturClientProtocol
     private let router: ActiveRoutingProtocol
     
@@ -43,10 +43,85 @@ public final class ActiveTransitRouter {
     }
     
     /// Fetches the subsequent stops for a given service journey.
-    /// - Parameter serviceJourneyId: The ID of the service journey (from Entur).
+    /// - Parameters:
+    ///   - serviceJourneyId: The ID of the service journey (from Entur).
+    ///   - referenceDate: The date/time around which the journey should be resolved (handles night routes).
     /// - Returns: An array of `TransitStop` representing the upcoming stops.
-    public func fetchSubsequentStops(for serviceJourneyId: String) async throws -> [TransitStop] {
-        return try await networkClient.fetchSubsequentStops(for: serviceJourneyId)
+    public func fetchSubsequentStops(for serviceJourneyId: String, referenceDate: Date = Date()) async throws -> [TransitStop] {
+        return try await networkClient.fetchSubsequentStops(for: serviceJourneyId, referenceDate: referenceDate)
+    }
+    
+    /// Plans a complete multi-leg active journey by fetching stops for all legs in parallel
+    /// and running `ActiveJourneyPlanner`.
+    public func planActiveJourney(
+        trip: TransitTrip,
+        startCoordinate: CLLocationCoordinate2D,
+        startName: String = "Min posisjon",
+        destinationCoordinate: CLLocationCoordinate2D?,
+        destinationName: String = "Destinasjon",
+        startTime: Date = Date(),
+        walkingSpeed: Double = 1.4,
+        safetyMargin: TimeInterval = 20,
+        preciseWalkDistanceProvider: PreciseWalkDistanceProvider? = nil
+    ) async throws -> PlannedJourney {
+        let planner = ActiveJourneyPlanner(router: router)
+        
+        if trip.isWalkOnly {
+            return await planner.plan(
+                trip: trip,
+                stopsByLeg: [],
+                startCoordinate: startCoordinate,
+                startName: startName,
+                destinationCoordinate: destinationCoordinate,
+                destinationName: destinationName,
+                startTime: startTime,
+                walkingSpeed: walkingSpeed,
+                safetyMargin: safetyMargin,
+                preciseWalkDistanceProvider: preciseWalkDistanceProvider
+            )
+        }
+        
+        let legs: [TransitLeg] = trip.transitLegs.isEmpty
+            ? [TransitLeg(
+                serviceJourneyId: trip.mainServiceJourneyId,
+                startName: nil,
+                destinationName: trip.destinationName,
+                mode: trip.mode,
+                description: trip.description,
+                expectedStartTime: trip.expectedStartTime,
+                expectedEndTime: trip.expectedEndTime
+            )]
+            : trip.transitLegs
+        
+        let client = networkClient
+        let stopsByLeg = try await withThrowingTaskGroup(of: (Int, [TransitStop]).self) { group in
+            for (index, leg) in legs.enumerated() {
+                let referenceDate = leg.expectedStartTime ?? startTime
+                group.addTask {
+                    let stops = try await client.fetchSubsequentStops(for: leg.serviceJourneyId, referenceDate: referenceDate)
+                    return (index, stops)
+                }
+            }
+            
+            var results = Array(repeating: [TransitStop](), count: legs.count)
+            for try await (index, stops) in group {
+                results[index] = stops
+            }
+            return results
+        }
+        
+        return await planner.plan(
+            trip: trip,
+            stopsByLeg: stopsByLeg,
+            startCoordinate: startCoordinate,
+            startName: startName,
+            destinationCoordinate: destinationCoordinate,
+            destinationName: destinationName,
+            startTime: startTime,
+            walkingSpeed: walkingSpeed,
+            safetyMargin: safetyMargin,
+            preciseWalkDistanceProvider: preciseWalkDistanceProvider
+        )
     }
     
     /// Finds the optimal transit stop to walk to based on the current position.

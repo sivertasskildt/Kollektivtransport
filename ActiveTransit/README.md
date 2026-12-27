@@ -7,15 +7,16 @@ Biblioteket er bygget uten bindinger til spesifikke UI-rammeverk (som SwiftUI el
 ## Kjernefunksjonalitet
 
 1. **Entur API Integrasjon:**
-   Inneholder en ferdigbygget GraphQL-klient (`EnturNetworkClient`) som kommuniserer med Entur Journey Planner v3. Den håndterer komplekse spørringer (som overgangen mellom transportdøgn og kalenderdøgn for natt-ruter) ut av boksen.
+   Inneholder en ferdigbygget GraphQL-klient (`EnturNetworkClient`) som kommuniserer med Entur Journey Planner v3. Den håndterer komplekse spørringer som natt-ruter over midnatt i `Europe/Oslo`-tidssone (`callsYesterday`, `callsToday`, `callsTomorrow` relativt til en `referenceDate`), samt `forBoarding`- og `cancellation`-flagg fra Entur.
    
    **Reisesøket optimaliserer for tidligst ankomst, ikke minst mulig gange.** Brukeren går gjerne lenger til et fjernere stopp hvis det gir raskere reise, så søket sender:
    - `walkReluctance: 1.0` – étt minutt gange teller likt med étt minutt om bord (Entur-standard er 2.0, som straffer gange og skjuler raskere ruter med lengre gange).
    - `walkSpeed` – brukerens egen ganghastighet, slik at Entur vet hvilke fjerne stopp brukeren faktisk rekker.
    - `numTripPatterns: 8` – flere alternativer, sortert etter ankomsttid.
+   - Rene gangturer inkluderes dersom de er innen 5 minutter av raskeste kollektivreise (eller når ingen kollektivalternativer finnes).
    
 2. **Ruting og Aktiv Overgang:**
-   Inneholder logikken for å ta en gitt transportrute (`serviceJourneyId`) og brukerens nåværende posisjon, for deretter å beregne hvilket stopp på ruten brukeren burde gå til for å korte ned ventetiden.
+   Inneholder `ActiveRouter` for å finne optimalt påstigningsstopp på en rute (filtrerer bort stopp med `forBoarding == false` eller `isCancelled == true`), samt `ActiveJourneyPlanner` for ren, deterministisk fler-etappers planlegging med `callKey`-disambiguering for ring-linjer, avkorting mot destinasjon og gang-forbi-etappe-sjekk.
    
 > **Merk om Omfang (Scope):** `ActiveRouter` jobber innenfor en *allerede valgt* rute. Valget av *hvilken* rute/linje (inkludert å gå til et fjernere stopp for å ta en raskere linje) gjøres av reisesøket hos Entur, som er konfigurert for tidligst ankomst (se over).
 
@@ -59,9 +60,10 @@ print("Du bør gå til: \(optimaltStopp.name)")
 ```
 
 ### Inkluderte Domenemodeller
-- `TransitStop`: Representerer et stoppested med navn, koordinater og forventet ankomsttid for bussen.
-- `TransitTrip`: Representerer en reise fra A til B (brukes av den innebygde reiseplanlegger-funksjonen).
+- `TransitStop`: Representerer et stoppested med navn, koordinater, forventet ankomst-/avgangstid, `forBoarding`, `isCancelled`, og `callKey` (disambiguering for ring-linjer).
+- `TransitTrip`: Representerer en reise fra A til B (inkluderer `walkDistanceMeters`, `isWalkOnly` og `durationMinutes`).
 - `TransitLeg`: Representerer en spesifikk etappe (f.eks. en T-bane-tur) med nøyaktige start- og slutt-tider, noe som løser disambiguering ved ring-linjer.
+- `PlannedJourney` / `PlannedStep` / `PlannedWalkStep` / `PlannedTransitStep`: Utdata fra `ActiveJourneyPlanner` / `ActiveTransitRouter.planActiveJourney(...)`.
 - `ActiveTransitError`: Omfattende error-handling for nettverksfeil, GraphQL-feil, og ruting-feil.
 
 ## Arkitektur

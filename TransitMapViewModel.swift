@@ -4,29 +4,96 @@ import CoreLocation
 import ActiveTransit
 import SwiftUI
 
+private enum WalkingRouteCacheError: Error {
+    case noRouteFound
+}
+
+private actor WalkingRouteCache {
+    private var cache: [String: MKRoute] = [:]
+    private var inFlight: [String: Task<MKRoute, Error>] = [:]
+    
+    private func cacheKey(from start: CLLocationCoordinate2D, to end: CLLocationCoordinate2D) -> String {
+        String(format: "%.5f,%.5f-%.5f,%.5f", start.latitude, start.longitude, end.latitude, end.longitude)
+    }
+    
+    func route(from start: CLLocationCoordinate2D, to end: CLLocationCoordinate2D) async throws -> MKRoute {
+        let key = cacheKey(from: start, to: end)
+        
+        if let cached = cache[key] {
+            return cached
+        }
+        
+        if let existingTask = inFlight[key] {
+            return try await existingTask.value
+        }
+        
+        let startLat = start.latitude
+        let startLon = start.longitude
+        let endLat = end.latitude
+        let endLon = end.longitude
+        
+        let task = Task<MKRoute, Error> {
+            let startCoord = CLLocationCoordinate2D(latitude: startLat, longitude: startLon)
+            let endCoord = CLLocationCoordinate2D(latitude: endLat, longitude: endLon)
+            
+            let request = MKDirections.Request()
+            request.source = MKMapItem(placemark: MKPlacemark(coordinate: startCoord))
+            request.destination = MKMapItem(placemark: MKPlacemark(coordinate: endCoord))
+            request.transportType = .walking
+            
+            let response = try await MKDirections(request: request).calculate()
+            guard let route = response.routes.first else {
+                throw WalkingRouteCacheError.noRouteFound
+            }
+            return route
+        }
+        
+        inFlight[key] = task
+        
+        do {
+            let route = try await task.value
+            cache[key] = route
+            inFlight[key] = nil
+            return route
+        } catch {
+            inFlight[key] = nil
+            throw error
+        }
+    }
+}
+
 @MainActor
 final class TransitMapViewModel: ObservableObject {
     @Published var cameraPosition: MapCameraPosition = .userLocation(fallback: .automatic)
-    @Published var allStops: [TransitStop] = []
-    @Published var optimalStops: [String: TransitStop] = [:]
-    @Published var closestStop: TransitStop?
-    @Published var transferStops: [TransitStop] = []
-    @Published var displayRegularStops: [TransitStop] = []
+    @Published var displayActiveTransferStops: [TransitStop] = []
+    @Published var displayRegularBoardingStops: [TransitStop] = []
     @Published var displayTransferStops: [TransitStop] = []
-    @Published var displayOptimalStops: [TransitStop] = []
+    @Published var displayRegularStops: [TransitStop] = []
     @Published var finalDestinationStop: TransitStop?
     @Published var itinerary: [ItineraryLeg] = []
     @Published var walkingRoutes: [WalkingRoute] = []
-    @Published var transitPolylines: [[CLLocationCoordinate2D]] = []
-    @Published var showItinerarySheet = true
+    @Published var transitPolylines: [TransitPolylineSegment] = []
+    @Published var showItinerarySheet = false
     @Published var errorMessage: String?
     @Published var isLoading = false
+    @Published var totalDurationMinutes: Int?
+    @Published var activeTransferCount: Int = 0
+    @Published var isShowingWholeJourney = false
     
     var hasFetchedRoute = false
-    private let router = ActiveTransitRouter(enturClientName: "sivertasskildt-aktivovergang")
     
-    // Klasse-nivå cache for gangruter, slik at vi ikke ber MapKit om samme rute flere ganger ved "Prøv igjen" eller visnings-oppdateringer.
-    private var mkRouteCache: [String: MKRoute] = [:]
+    private var router: ActiveTransitRouter
+    private let routeCache = WalkingRouteCache()
+    private var activeWalkRegion: MKCoordinateRegion?
+    private var wholeJourneyRegion: MKCoordinateRegion?
+    
+    init(router: ActiveTransitRouter = .shared) {
+        self.router = router
+    }
+    
+    func configureRouter(_ router: ActiveTransitRouter) {
+        self.router = router
+    }
     
     /// Resets the fetch state so the route can be re-fetched.
     func retry() {
@@ -34,309 +101,286 @@ final class TransitMapViewModel: ObservableObject {
         errorMessage = nil
     }
     
-    func fetchActiveTransitRoute(currentLocation: CLLocation, trip: TransitTrip, destinationCoordinate: CLLocationCoordinate2D?, userSettings: UserSettings) async {
+    func refreshRoute(
+        currentLocation: CLLocation,
+        trip: TransitTrip,
+        destinationCoordinate: CLLocationCoordinate2D?,
+        destinationName: String = L10n.Map.destination,
+        startName: String = L10n.TripPlanner.myLocation,
+        userSettings: UserSettings
+    ) async {
+        retry()
+        await fetchActiveTransitRoute(
+            currentLocation: currentLocation,
+            trip: trip,
+            destinationCoordinate: destinationCoordinate,
+            destinationName: destinationName,
+            startName: startName,
+            userSettings: userSettings
+        )
+    }
+    
+    func fitActiveWalk() {
+        guard let region = activeWalkRegion else {
+            fitWholeJourney()
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.35)) {
+            cameraPosition = .region(region)
+            isShowingWholeJourney = false
+        }
+    }
+    
+    func fitWholeJourney() {
+        guard let region = wholeJourneyRegion else { return }
+        withAnimation(.easeInOut(duration: 0.35)) {
+            cameraPosition = .region(region)
+            isShowingWholeJourney = true
+        }
+    }
+    
+    func toggleCameraFit() {
+        if isShowingWholeJourney {
+            fitActiveWalk()
+        } else {
+            fitWholeJourney()
+        }
+    }
+    
+    func fetchActiveTransitRoute(
+        currentLocation: CLLocation,
+        trip: TransitTrip,
+        destinationCoordinate: CLLocationCoordinate2D?,
+        destinationName: String = L10n.Map.destination,
+        startName: String = L10n.TripPlanner.myLocation,
+        userSettings: UserSettings
+    ) async {
         guard !hasFetchedRoute else { return }
         hasFetchedRoute = true
         
         isLoading = true
         errorMessage = nil
         
+        defer { isLoading = false }
+        
         do {
-            var combinedStops: [TransitStop] = []
-            var newTransferStops: [TransitStop] = []
-            var newFinalDestStop: TransitStop? = nil
-            var newOptimalStops: [String: TransitStop] = [:]
+            let cache = self.routeCache
+            let preciseProvider: PreciseWalkDistanceProvider = { start, end in
+                try await cache.route(from: start, to: end).distance
+            }
+            
+            let journey = try await router.planActiveJourney(
+                trip: trip,
+                startCoordinate: currentLocation.coordinate,
+                startName: startName,
+                destinationCoordinate: destinationCoordinate,
+                destinationName: destinationName,
+                startTime: Date(),
+                walkingSpeed: userSettings.walkingSpeed,
+                safetyMargin: userSettings.safetyMargin,
+                preciseWalkDistanceProvider: preciseProvider
+            )
+            
+            try Task.checkCancellation()
+            
             var newItinerary: [ItineraryLeg] = []
             var newWalkingRoutes: [WalkingRoute] = []
-            var newTransitPolylines: [[CLLocationCoordinate2D]] = []
+            var newTransitPolylines: [TransitPolylineSegment] = []
+            var firstWalkCoordinates: [CLLocationCoordinate2D]?
+            var allJourneyCoordinates: [CLLocationCoordinate2D] = [currentLocation.coordinate]
+            var transferHeaderShownForNextTransit = false
             
-            func getWalkingRoute(start: CLLocationCoordinate2D, end: CLLocationCoordinate2D) async throws -> MKRoute {
-                let key = "\(start.latitude),\(start.longitude)-\(end.latitude),\(end.longitude)"
-                if let cached = mkRouteCache[key] { return cached }
-                
-                let request = MKDirections.Request()
-                request.source = MKMapItem(placemark: MKPlacemark(coordinate: start))
-                request.destination = MKMapItem(placemark: MKPlacemark(coordinate: end))
-                request.transportType = .walking
-                
-                try await Task.sleep(nanoseconds: 200_000_000) // Small delay to avoid rate limiting
-                let response = try await MKDirections(request: request).calculate()
-                
-                if let route = response.routes.first {
-                    mkRouteCache[key] = route
-                    return route
-                }
-                throw NSError(domain: "MKDirectionsError", code: -1, userInfo: [NSLocalizedDescriptionKey: "Fant ingen rute"])
+            if let destinationCoordinate {
+                allJourneyCoordinates.append(destinationCoordinate)
             }
             
-            let legs = trip.transitLegs.isEmpty ? [TransitLeg(serviceJourneyId: trip.mainServiceJourneyId, startName: nil, destinationName: trip.destinationName, mode: trip.mode, description: trip.description)] : trip.transitLegs
-            
-            // Forhåndslast stopp for alle etapper parallelt for å kutte ned på nettverkstiden!
-            var preFetchedStops: [[TransitStop]] = Array(repeating: [], count: legs.count)
-            
-            // Fang opp routeren lokalt for å unngå "@MainActor"-feil i Swift Concurrency når vi kjører i bakgrunnen
-            let localRouter = self.router
-            
-            try await withThrowingTaskGroup(of: (Int, [TransitStop]).self) { group in
-                for (index, leg) in legs.enumerated() {
-                    group.addTask {
-                        let stops = try await localRouter.fetchSubsequentStops(for: leg.serviceJourneyId)
-                        return (index, stops)
-                    }
-                }
-                for try await (index, stops) in group {
-                    preFetchedStops[index] = stops
-                }
-            }
-            
-            var didTruncate = false
-            var currentPhysicalCoordinate = currentLocation.coordinate
-            // Tidspunktet reisen starter. Brukes for å avgjøre om vi fortsatt er på første fysiske etappe
-            // (sammenligning mot `Date()` fungerer ikke, siden den alltid er noen nanosekunder senere).
-            let journeyStartTime = Date()
-            var currentPhysicalTime = journeyStartTime
-            let walkingSpeed = userSettings.walkingSpeed
-            
-            for (index, leg) in legs.enumerated() {
-                let fetchedStops = preFetchedStops[index]
+            for (index, step) in journey.steps.enumerated() {
+                try Task.checkCancellation()
                 
-                var startIndex = 0
-                if let startName = leg.startName {
-                    let candidates = fetchedStops.enumerated().filter { $0.element.name == startName }
-                    if let expectedTime = leg.expectedStartTime, !candidates.isEmpty {
-                        if let best = candidates.min(by: { abs($0.element.expectedArrivalTime.timeIntervalSince(expectedTime)) < abs($1.element.expectedArrivalTime.timeIntervalSince(expectedTime)) }) {
-                            startIndex = best.offset
-                        }
-                    } else if let idx = candidates.first?.offset {
-                        startIndex = idx
-                    }
-                }
-                
-                var endIndex = fetchedStops.count - 1
-                if let destName = leg.destinationName {
-                    let candidates = fetchedStops.enumerated().filter { $0.element.name == destName }
-                    if let expectedTime = leg.expectedEndTime, !candidates.isEmpty {
-                        if let best = candidates.min(by: { abs($0.element.expectedArrivalTime.timeIntervalSince(expectedTime)) < abs($1.element.expectedArrivalTime.timeIntervalSince(expectedTime)) }) {
-                            endIndex = best.offset
-                        }
-                    } else if let idx = candidates.last?.offset {
-                        endIndex = idx
-                    }
-                }
-                
-                var optimalForThisLeg: TransitStop? = nil
-                do {
-                    if startIndex <= endIndex {
-                        let relevantStops = Array(fetchedStops[startIndex...endIndex])
-                        
-                        // Presis gangtid fra MapKit, men basert på brukerens egen ganghastighet.
-                        // (`route.expectedTravelTime` bruker Apples standardhastighet og ville gitt feil svar for raske/trege brukere.)
-                        let preciseProvider: PreciseWalkTimeProvider = { @MainActor (startLoc: CLLocation, targetStop: TransitStop) async throws -> TimeInterval in
-                            let route = try await getWalkingRoute(start: startLoc.coordinate, end: targetStop.location.coordinate)
-                            return route.distance / walkingSpeed
-                        }
-                        
-                        optimalForThisLeg = try await router.findOptimalBoardingStop(
-                            stops: relevantStops,
-                            currentPosition: CLLocation(latitude: currentPhysicalCoordinate.latitude, longitude: currentPhysicalCoordinate.longitude),
-                            startTime: currentPhysicalTime,
-                            walkingSpeed: walkingSpeed,
-                            safetyMargin: userSettings.safetyMargin,
-                            preciseWalkTimeProvider: preciseProvider
-                        )
-                    }
-                } catch {
-                    // Fant ikke noe bedre stopp
-                    if currentPhysicalTime == journeyStartTime { // If this is the first physical leg
-                        optimalForThisLeg = fetchedStops[startIndex]
-                    }
-                }
-                
-                var skippedCount = 0
-                if let optimal = optimalForThisLeg {
-                    if let optIdx = fetchedStops.firstIndex(where: { $0.id == optimal.id }), optIdx >= startIndex, optIdx <= endIndex {
-                        if optIdx > startIndex {
-                            skippedCount = optIdx - startIndex
-                            startIndex = optIdx
-                        }
+                switch step {
+                case .walk(let walk):
+                    let lineDescription: String
+                    switch walk.kind {
+                    case .walkEntireJourney:
+                        lineDescription = L10n.Map.walkEntireJourney
+                    case .toFirstStop, .transferWalk:
+                        lineDescription = walk.isActiveTransfer ? L10n.Map.activeTransfer : L10n.A11y.walkTo(walk.toName)
+                    case .truncateToDestination, .toDestination:
+                        lineDescription = walk.isActiveTransfer ? L10n.Map.activeTransfer : L10n.Map.walkToDestination
                     }
                     
-                    if startIndex < endIndex {
-                        newOptimalStops[leg.serviceJourneyId] = optimal
+                    let durationMinutes = max(1, Int(round(walk.durationSeconds / 60)))
+                    let walkTransferStationName: String?
+                    let walkWaitMinutes: Int?
+                    if case .transferWalk(let stationName, let waitMinutes) = walk.kind {
+                        walkTransferStationName = stationName
+                        walkWaitMinutes = waitMinutes
+                        transferHeaderShownForNextTransit = true
+                    } else {
+                        walkTransferStationName = nil
+                        walkWaitMinutes = nil
+                        transferHeaderShownForNextTransit = false
                     }
-                }
-                
-                if startIndex < endIndex {
-                    // We are actually boarding this leg!
-                    let actualStartStop = fetchedStops[startIndex]
                     
-                    // Draw walking route from current physical location to the start stop
-                    let destCoord = CLLocationCoordinate2D(latitude: actualStartStop.latitude, longitude: actualStartStop.longitude)
+                    newItinerary.append(ItineraryLeg(
+                        legIndex: index,
+                        mode: .foot,
+                        lineDescription: lineDescription,
+                        waitTimeMinutes: walkWaitMinutes,
+                        transferStationName: walkTransferStationName,
+                        optimalBoardingStop: nil,
+                        skippedStopsCount: walk.skippedStopsCount,
+                        boardingStopName: walk.fromName,
+                        boardingTime: walk.startTime,
+                        alightingStopName: walk.toName,
+                        alightingTime: walk.arrivalTime,
+                        walkDistanceMeters: walk.distanceMeters,
+                        walkDurationMinutes: durationMinutes,
+                        savedWaitMinutes: walk.savedWaitMinutes,
+                        isActiveTransfer: walk.isActiveTransfer,
+                        missedSafetyMargin: false
+                    ))
+                    
+                    let fromCoord = walk.from.clCoordinate
+                    let toCoord = walk.to.clCoordinate
+                    allJourneyCoordinates.append(fromCoord)
+                    allJourneyCoordinates.append(toCoord)
+                    
+                    let polyline: MKPolyline
                     do {
-                        let route = try await getWalkingRoute(start: currentPhysicalCoordinate, end: destCoord)
-                        newWalkingRoutes.append(WalkingRoute(polyline: route.polyline))
+                        let route = try await routeCache.route(from: fromCoord, to: toCoord)
+                        polyline = route.polyline
+                    } catch is CancellationError {
+                        throw CancellationError()
                     } catch {
-                        print("Kunne ikke beregne gå-rute: \(error.localizedDescription)")
+                        if let urlError = error as? URLError, urlError.code == .cancelled {
+                            throw CancellationError()
+                        }
+                        var fallbackCoords = [fromCoord, toCoord]
+                        polyline = MKPolyline(coordinates: &fallbackCoords, count: 2)
                     }
                     
-                    let legStops = Array(fetchedStops[startIndex...endIndex])
-                    combinedStops.append(contentsOf: legStops)
+                    newWalkingRoutes.append(WalkingRoute(
+                        polyline: polyline,
+                        isActiveTransfer: walk.isActiveTransfer
+                    ))
                     
-                    let polyCoords = legStops.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
-                    newTransitPolylines.append(polyCoords)
-                    
-                    if let alightingStop = legStops.last {
-                        let waitTime = actualStartStop.expectedArrivalTime.timeIntervalSince(currentPhysicalTime)
-                        let legWaitTimeMinutes = currentPhysicalTime == journeyStartTime ? nil : Int(max(0, waitTime / 60))
-                        
-                        let itinLeg = ItineraryLeg(
-                            legIndex: index,
-                            mode: leg.mode,
-                            lineDescription: leg.description,
-                            waitTimeMinutes: legWaitTimeMinutes,
-                            transferStationName: nil, // Simplified for now
-                            optimalBoardingStop: optimalForThisLeg,
-                            skippedStopsCount: skippedCount,
-                            boardingStopName: actualStartStop.name,
-                            boardingTime: actualStartStop.expectedArrivalTime,
-                            alightingStopName: alightingStop.name,
-                            alightingTime: alightingStop.expectedArrivalTime
-                        )
-                        newItinerary.append(itinLeg)
-                        
-                        // Update physical location for the next leg
-                        currentPhysicalCoordinate = CLLocationCoordinate2D(latitude: alightingStop.latitude, longitude: alightingStop.longitude)
-                        currentPhysicalTime = alightingStop.expectedArrivalTime
-                        
-                        // Check if we should truncate (walk from here to final destination)
-                        var shouldTruncate = false
-                        if let dest = destinationCoordinate, index < legs.count - 1 {
-                            let alightingLoc = CLLocation(latitude: alightingStop.latitude, longitude: alightingStop.longitude)
-                            let finalLoc = CLLocation(latitude: dest.latitude, longitude: dest.longitude)
-                            let distance = alightingLoc.distance(from: finalLoc)
-                            let walkingTime = distance / userSettings.walkingSpeed
-                            let arrivalTimeIfWalking = alightingStop.expectedArrivalTime.addingTimeInterval(walkingTime)
-                            
-                            if arrivalTimeIfWalking <= trip.expectedEndTime {
-                                shouldTruncate = true
-                                newFinalDestStop = alightingStop
-                                
-                                let walkLeg = ItineraryLeg(
-                                    legIndex: index + 1,
-                                    mode: .foot,
-                                    lineDescription: "Aktiv Overgang",
-                                    waitTimeMinutes: nil,
-                                    transferStationName: nil,
-                                    optimalBoardingStop: nil,
-                                    skippedStopsCount: 0,
-                                    boardingStopName: alightingStop.name,
-                                    boardingTime: alightingStop.expectedArrivalTime,
-                                    alightingStopName: "Destinasjon",
-                                    alightingTime: arrivalTimeIfWalking
-                                )
-                                newItinerary.append(walkLeg)
-                                
-                                do {
-                                    let route = try await getWalkingRoute(start: alightingLoc.coordinate, end: dest)
-                                    newWalkingRoutes.append(WalkingRoute(polyline: route.polyline))
-                                } catch {
-                                    print("Kunne ikke beregne gå-rute til destinasjon: \(error.localizedDescription)")
-                                }
-                            }
-                        }
-                        
-                        if shouldTruncate {
-                            didTruncate = true
-                            break
-                        } else {
-                            if index < legs.count - 1 {
-                                newTransferStops.append(alightingStop)
-                            } else {
-                                newFinalDestStop = alightingStop
-                            }
-                        }
+                    if firstWalkCoordinates == nil {
+                        firstWalkCoordinates = Self.extractCoordinates(from: polyline)
                     }
-                } else {
-                    // We walked past this entire leg (startIndex == endIndex).
-                    // We don't update physical coordinates here, so the next leg will calculate
-                    // a walking route straight from our previous location to its start stop!
+                    
+                case .transit(let transit):
+                    let transitTransferStationName = transferHeaderShownForNextTransit ? nil : transit.transferStationName
+                    let transitWaitMinutes = transferHeaderShownForNextTransit ? nil : transit.waitTimeMinutes
+                    transferHeaderShownForNextTransit = false
+                    
+                    newItinerary.append(ItineraryLeg(
+                        legIndex: index,
+                        mode: transit.mode,
+                        lineDescription: transit.lineDescription,
+                        waitTimeMinutes: transitWaitMinutes,
+                        transferStationName: transitTransferStationName,
+                        optimalBoardingStop: transit.boardingStop,
+                        skippedStopsCount: transit.skippedStopsCount,
+                        boardingStopName: transit.boardingStop.name,
+                        boardingTime: transit.boardingStop.expectedArrivalTime,
+                        alightingStopName: transit.alightingStop.name,
+                        alightingTime: transit.alightingStop.expectedArrivalTime,
+                        walkDistanceMeters: nil,
+                        walkDurationMinutes: nil,
+                        savedWaitMinutes: nil,
+                        isActiveTransfer: transit.isActiveTransfer,
+                        missedSafetyMargin: transit.missedSafetyMargin
+                    ))
+                    
+                    let coords = transit.stops.map(\.coordinate)
+                    allJourneyCoordinates.append(contentsOf: coords)
+                    if coords.count >= 2 {
+                        newTransitPolylines.append(TransitPolylineSegment(
+                            coordinates: coords,
+                            mode: transit.mode
+                        ))
+                    }
                 }
             }
             
-            if !didTruncate, let dest = destinationCoordinate, let finalStop = newFinalDestStop {
-                let finalLoc = CLLocation(latitude: finalStop.latitude, longitude: finalStop.longitude)
-                let distance = finalLoc.distance(from: CLLocation(latitude: dest.latitude, longitude: dest.longitude))
-                let walkingTime = distance / userSettings.walkingSpeed
-                let arrivalTimeIfWalking = finalStop.expectedArrivalTime.addingTimeInterval(walkingTime)
-                
-                let walkLeg = ItineraryLeg(
-                    legIndex: legs.count,
-                    mode: .foot,
-                    lineDescription: "Gå til destinasjonen",
-                    waitTimeMinutes: nil,
-                    transferStationName: nil,
-                    optimalBoardingStop: nil,
-                    skippedStopsCount: 0,
-                    boardingStopName: finalStop.name,
-                    boardingTime: finalStop.expectedArrivalTime,
-                    alightingStopName: "Destinasjon",
-                    alightingTime: arrivalTimeIfWalking
-                )
-                newItinerary.append(walkLeg)
-                
-                let startCoord = finalLoc.coordinate
-                let destCoord = dest
-                do {
-                    let route = try await getWalkingRoute(start: startCoord, end: destCoord)
-                    newWalkingRoutes.append(WalkingRoute(polyline: route.polyline))
-                } catch {
-                    print("Kunne ikke beregne siste gå-rute: \(error.localizedDescription)")
-                }
-            }
+            let specialKeys = Set(
+                (journey.activeTransferStops + journey.regularBoardingStops + journey.transferStops)
+                    .map(\.callKey)
+            )
             
-            self.optimalStops = newOptimalStops
-            self.transferStops = newTransferStops
-            self.finalDestinationStop = newFinalDestStop
             self.itinerary = newItinerary
             self.walkingRoutes = newWalkingRoutes
             self.transitPolylines = newTransitPolylines
+            self.displayActiveTransferStops = journey.activeTransferStops
+            self.displayRegularBoardingStops = journey.regularBoardingStops
+            self.displayTransferStops = journey.transferStops
+            self.displayRegularStops = journey.allDisplayedStops.filter { !specialKeys.contains($0.callKey) }
+            self.finalDestinationStop = journey.finalAlightingStop
+            self.totalDurationMinutes = max(1, Int(round(journey.totalEndTime.timeIntervalSince(journey.totalStartTime) / 60)))
+            self.activeTransferCount = journey.activeTransferStops.count
             
-            var uniqueStops: [TransitStop] = []
-            var seenIds = Set<String>()
-            for stop in combinedStops {
-                if !seenIds.contains(stop.id) {
-                    uniqueStops.append(stop)
-                    seenIds.insert(stop.id)
-                }
+            self.activeWalkRegion = firstWalkCoordinates.flatMap { Self.regionFitting(coordinates: $0) }
+            self.wholeJourneyRegion = Self.regionFitting(coordinates: allJourneyCoordinates)
+            
+            if self.activeWalkRegion != nil {
+                fitActiveWalk()
+            } else {
+                fitWholeJourney()
             }
             
-            self.allStops = uniqueStops
-            
-            let optimalIds = Set(newOptimalStops.values.map { $0.id })
-            let transferIds = Set(newTransferStops.map { $0.id })
-            
-            self.displayOptimalStops = Array(newOptimalStops.values)
-            self.displayTransferStops = newTransferStops.filter { !optimalIds.contains($0.id) }
-            self.displayRegularStops = uniqueStops.filter { !optimalIds.contains($0.id) && !transferIds.contains($0.id) }
-            
-            if let firstStop = self.allStops.first {
-                self.closestStop = firstStop
-            }
-            
-            if let firstOptimal = self.optimalStops[legs.first?.serviceJourneyId ?? ""] {
-                let coord = CLLocationCoordinate2D(latitude: firstOptimal.latitude, longitude: firstOptimal.longitude)
-                self.cameraPosition = .region(MKCoordinateRegion(center: coord, latitudinalMeters: 1000, longitudinalMeters: 1000))
-            } else if let closest = self.closestStop {
-                let coord = CLLocationCoordinate2D(latitude: closest.latitude, longitude: closest.longitude)
-                self.cameraPosition = .region(MKCoordinateRegion(center: coord, latitudinalMeters: 1000, longitudinalMeters: 1000))
-            }
-            
+        } catch is CancellationError {
+            hasFetchedRoute = false
+        } catch let error as URLError where error.code == .cancelled {
+            hasFetchedRoute = false
         } catch let error as ActiveTransitError {
-            self.errorMessage = "Feil med Aktiv Overgang: \(error.localizedDescription)"
+            self.errorMessage = L10n.Errors.activeTransitError(error.localizedDescription)
         } catch {
-            self.errorMessage = "En uventet feil oppstod: \(error.localizedDescription)"
+            self.errorMessage = L10n.Errors.unexpectedError(error.localizedDescription)
+        }
+    }
+    
+    // MARK: - Map Geometry Helpers
+    
+    private static func extractCoordinates(from polyline: MKPolyline) -> [CLLocationCoordinate2D] {
+        guard polyline.pointCount > 0 else { return [] }
+        var coords = Array(repeating: CLLocationCoordinate2D(), count: polyline.pointCount)
+        polyline.getCoordinates(&coords, range: NSRange(location: 0, length: polyline.pointCount))
+        return coords
+    }
+    
+    private static func regionFitting(coordinates: [CLLocationCoordinate2D]) -> MKCoordinateRegion? {
+        let valid = coordinates.filter(CLLocationCoordinate2DIsValid)
+        guard !valid.isEmpty else { return nil }
+        
+        var minLat = valid[0].latitude
+        var maxLat = valid[0].latitude
+        var minLon = valid[0].longitude
+        var maxLon = valid[0].longitude
+        
+        for coord in valid.dropFirst() {
+            minLat = min(minLat, coord.latitude)
+            maxLat = max(maxLat, coord.latitude)
+            minLon = min(minLon, coord.longitude)
+            maxLon = max(maxLon, coord.longitude)
         }
         
-        isLoading = false
+        let centerLat = (minLat + maxLat) / 2
+        let centerLon = (minLon + maxLon) / 2
+        let center = CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon)
+        
+        let paddingFactor = 1.4
+        let minSpanMeters = 600.0
+        let minLatDelta = minSpanMeters / 111_000.0
+        let cosLat = max(0.01, cos(centerLat * .pi / 180.0))
+        let minLonDelta = minSpanMeters / (111_000.0 * cosLat)
+        
+        let latDelta = max((maxLat - minLat) * paddingFactor, minLatDelta)
+        let lonDelta = max((maxLon - minLon) * paddingFactor, minLonDelta)
+        
+        return MKCoordinateRegion(
+            center: center,
+            span: MKCoordinateSpan(latitudeDelta: latDelta, longitudeDelta: lonDelta)
+        )
     }
 }

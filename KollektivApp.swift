@@ -1,4 +1,5 @@
 import SwiftUI
+import ActiveTransit
 
 @main
 struct KollektivApp: App {
@@ -8,17 +9,19 @@ struct KollektivApp: App {
     
     var body: some Scene {
         WindowGroup {
-            if userSettings.hasCompletedOnboarding {
-                TripPlannerView()
-                    .environmentObject(locationManager)
-                    .environmentObject(userSettings)
-                    .environmentObject(favoritesManager)
-                    .environment(\.locale, .init(identifier: "nb_NO"))
-            } else {
-                OnboardingView()
-                    .environmentObject(userSettings)
-                    .environment(\.locale, .init(identifier: "nb_NO"))
+            Group {
+                if userSettings.hasCompletedOnboarding {
+                    TripPlannerView()
+                        .environmentObject(locationManager)
+                        .environmentObject(userSettings)
+                        .environmentObject(favoritesManager)
+                } else {
+                    OnboardingView()
+                        .environmentObject(userSettings)
+                }
             }
+            .environment(\.transitRouter, ActiveTransitRouter.shared)
+            .environment(\.locale, .init(identifier: "nb_NO"))
         }
     }
 }

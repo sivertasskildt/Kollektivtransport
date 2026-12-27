@@ -23,6 +23,9 @@
 		AA000001AABB00010000AA04 /* FavoriteLocation.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000001AABB00010000BB04 /* FavoriteLocation.swift */; };
 		AA000001AABB00010000AA05 /* FavoritesManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000001AABB00010000BB05 /* FavoritesManager.swift */; };
 		AA000001AABB00010000AA06 /* SaveFavoriteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000001AABB00010000BB06 /* SaveFavoriteView.swift */; };
+		AA000001AABB00010000AA07 /* PlaceSearchService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000001AABB00010000BB07 /* PlaceSearchService.swift */; };
+		AA000001AABB00010000AA08 /* TripPlannerViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000001AABB00010000BB08 /* TripPlannerViewModel.swift */; };
+		AA000001AABB00010000AA09 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = AA000001AABB00010000BB09 /* PrivacyInfo.xcprivacy */; };
 		D3CBE45F38C1754BDCBE9CDA /* ActiveTransit in Frameworks */ = {isa = PBXBuildFile; productRef = 55C6ABE7E6DBED79A7084DE2 /* ActiveTransit */; };
 /* End PBXBuildFile section */
 
@@ -43,6 +46,9 @@
 		AA000001AABB00010000BB04 /* FavoriteLocation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoriteLocation.swift; sourceTree = "<group>"; };
 		AA000001AABB00010000BB05 /* FavoritesManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoritesManager.swift; sourceTree = "<group>"; };
 		AA000001AABB00010000BB06 /* SaveFavoriteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SaveFavoriteView.swift; sourceTree = "<group>"; };
+		AA000001AABB00010000BB07 /* PlaceSearchService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaceSearchService.swift; sourceTree = "<group>"; };
+		AA000001AABB00010000BB08 /* TripPlannerViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TripPlannerViewModel.swift; sourceTree = "<group>"; };
+		AA000001AABB00010000BB09 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		D34F374DF35D4BF0E8E5E3A5 /* ActiveTransit */ = {isa = PBXFileReference; lastKnownFileType = folder; path = ActiveTransit; sourceTree = SOURCE_ROOT; };
 		F19852D1E87137D1AE6DB6EE /* TransitMapView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransitMapView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -79,6 +85,10 @@
 				AA000001AABB00010000BB05 /* FavoritesManager.swift */,
 				AA000001AABB00010000BB06 /* SaveFavoriteView.swift */,
 				022A07B73067D64100222320 /* EditFavoriteView.swift */,
+				02ED859230609F5E00153DC2 /* TripPlannerView.swift */,
+				AA000001AABB00010000BB07 /* PlaceSearchService.swift */,
+				AA000001AABB00010000BB08 /* TripPlannerViewModel.swift */,
+				AA000001AABB00010000BB09 /* PrivacyInfo.xcprivacy */,
 			);
 			sourceTree = "<group>";
 		};
@@ -94,7 +104,6 @@
 			isa = PBXGroup;
 			children = (
 				318109DB2FDCFB6875B0226B /* KollektivApp.app */,
-				02ED859230609F5E00153DC2 /* TripPlannerView.swift */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -130,6 +139,12 @@
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					4BA19DD072582FB47FA68876 = {
+						DevelopmentTeam = 8J2274H5H6;
+						ProvisioningStyle = Automatic;
+					};
+				};
 			};
 			buildConfigurationList = F438694CC8D2CB4B681F22C9 /* Build configuration list for PBXProject "KollektivApp" */;
 			compatibilityVersion = "Xcode 14.0";
@@ -157,6 +172,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				0298D1F330648C250020F1D8 /* Assets.xcassets in Resources */,
+				AA000001AABB00010000AA09 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -182,6 +198,8 @@
 				AA000001AABB00010000AA04 /* FavoriteLocation.swift in Sources */,
 				AA000001AABB00010000AA05 /* FavoritesManager.swift in Sources */,
 				AA000001AABB00010000AA06 /* SaveFavoriteView.swift in Sources */,
+				AA000001AABB00010000AA07 /* PlaceSearchService.swift in Sources */,
+				AA000001AABB00010000AA08 /* TripPlannerViewModel.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -192,7 +210,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 8J2274H5H6;
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -201,7 +219,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = AktivOvergang;
 				SDKROOT = iphoneos;
-				TARGETED_DEVICE_FAMILY = "1,2";
+				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Debug;
 		};
@@ -328,7 +346,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = 8J2274H5H6;
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -337,7 +355,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = AktivOvergang;
 				SDKROOT = iphoneos;
-				TARGETED_DEVICE_FAMILY = "1,2";
+				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Release;
 		};

@@ -5,11 +5,7 @@ import SwiftUI
 final class FavoritesManager: ObservableObject {
     @AppStorage("savedFavorites") private var favoritesData: Data = Data()
     
-    @Published var favorites: [FavoriteLocation] = [] {
-        didSet {
-            saveToDisk()
-        }
-    }
+    @Published var favorites: [FavoriteLocation] = []
     
     init() {
         loadFromDisk()
@@ -23,15 +19,21 @@ final class FavoritesManager: ObservableObject {
             favorites.removeAll { $0.type == favorite.type }
         }
         favorites.append(favorite)
+        saveToDisk()
     }
     
     func remove(_ favorite: FavoriteLocation) {
         favorites.removeAll { $0.id == favorite.id }
+        saveToDisk()
     }
     
     func update(_ favorite: FavoriteLocation) {
+        if favorite.type != .custom {
+            favorites.removeAll { $0.id != favorite.id && $0.type == favorite.type }
+        }
         if let index = favorites.firstIndex(where: { $0.id == favorite.id }) {
             favorites[index] = favorite
+            saveToDisk()
         }
     }
     

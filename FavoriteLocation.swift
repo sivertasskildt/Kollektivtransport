@@ -43,17 +43,6 @@ enum FavoriteType: String, Codable, CaseIterable, Identifiable {
         }
     }
     
-    /// The emoji for display in chips.
-    var emoji: String {
-        switch self {
-        case .home: return "🏠"
-        case .work: return "🏢"
-        case .school: return "🎓"
-        case .gym: return "🏋️"
-        case .custom: return "📍"
-        }
-    }
-    
     /// The Norwegian display name for this type.
     var displayName: String {
         switch self {

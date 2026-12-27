@@ -13,7 +13,7 @@ import CoreLocation
 /// 3. Verifisering med presis gangtid (f.eks. MapKit) i parallelle runder, med et fast budsjett.
 /// 4. Fallback: forsiktig heuristikk for stopp som ikke kunne verifiseres. Et stopp som er
 ///    eksplisitt avvist av presis gangtid returneres aldri.
-public final class ActiveRouter: ActiveRoutingProtocol {
+public final class ActiveRouter: ActiveRoutingProtocol, Sendable {
     
     /// Luftlinje er en nedre grense for faktisk gangavstand. Faktor 1.0 i grovfiltreringen
     /// betyr at vi aldri forkaster et stopp brukeren faktisk rekker.
@@ -40,6 +40,10 @@ public final class ActiveRouter: ActiveRoutingProtocol {
         preciseWalkTimeProvider: PreciseWalkTimeProvider? = nil
     ) async throws -> TransitStop {
         
+        guard walkingSpeed > 0 else {
+            throw ActiveTransitError.noBetterStopFound
+        }
+        
         let now = startTime
         
         func canReach(_ stop: TransitStop, walkTime: TimeInterval) -> Bool {
@@ -55,7 +59,12 @@ public final class ActiveRouter: ActiveRoutingProtocol {
         // nær brukeren etter mange utilgjengelige stopp) og ranger lengst ut på ruten først.
         // `stops` er i kjørerekkefølge, så reversering gir riktig rangering.
         let rankedCandidates: [TransitStop] = stops
-            .filter { $0.expectedArrivalTime > now && canReachHeuristically($0, detourFactor: pruningDetourFactor) }
+            .filter {
+                $0.forBoarding &&
+                !$0.isCancelled &&
+                $0.expectedArrivalTime > now &&
+                canReachHeuristically($0, detourFactor: pruningDetourFactor)
+            }
             .reversed()
         
         guard !rankedCandidates.isEmpty else {

@@ -5,32 +5,39 @@ struct SettingsView: View {
     @EnvironmentObject var userSettings: UserSettings
     @EnvironmentObject var favoritesManager: FavoritesManager
     @State private var editingFavorite: FavoriteLocation?
+    @State private var showPrivacySheet = false
+
+    private var appVersionText: String {
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+        let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+        return "\(shortVersion) (\(buildNumber))"
+    }
     
     var body: some View {
         NavigationStack {
             Form {
-                Section(header: Text("Gå-hastighet")) {
-                    Picker("Hvor raskt går du?", selection: $userSettings.walkingSpeed) {
-                        Text("🐢 Rolig (1.0 m/s)").tag(1.0)
-                        Text("🚶 Normal (1.4 m/s)").tag(1.4)
-                        Text("🏃 Rask (1.8 m/s)").tag(1.8)
+                Section(header: Text(L10n.Settings.walkingSpeed)) {
+                    Picker(L10n.Settings.walkingSpeedQuestion, selection: $userSettings.walkingSpeed) {
+                        Text(L10n.Settings.speedSlowOption).tag(1.0)
+                        Text(L10n.Settings.speedNormalOption).tag(1.4)
+                        Text(L10n.Settings.speedFastOption).tag(1.8)
                     }
                     .pickerStyle(.inline)
                 }
                 
-                Section(header: Text("Sikkerhetsmargin")) {
-                    Picker("Tid før avgang", selection: $userSettings.safetyMargin) {
-                        Text("0 sek (Ingen margin!)").tag(0.0)
-                        Text("20 sekunder (Aktiv)").tag(20.0)
-                        Text("45 sekunder").tag(45.0)
-                        Text("1 minutt").tag(60.0)
-                        Text("2 minutter").tag(120.0)
+                Section(header: Text(L10n.Settings.safetyMargin)) {
+                    Picker(L10n.Settings.timeBeforeDeparture, selection: $userSettings.safetyMargin) {
+                        Text(L10n.Settings.margin0).tag(0.0)
+                        Text(L10n.Settings.margin20).tag(20.0)
+                        Text(L10n.Settings.margin45).tag(45.0)
+                        Text(L10n.Settings.margin60).tag(60.0)
+                        Text(L10n.Settings.margin120).tag(120.0)
                     }
                 }
                 
-                Section(header: Text("Favoritter")) {
+                Section(header: Text(L10n.Settings.favorites)) {
                     if favoritesManager.favorites.isEmpty {
-                        Text("Ingen lagrede favoritter.")
+                        Text(L10n.Settings.noSavedFavorites)
                             .foregroundColor(.secondary)
                     } else {
                         ForEach(favoritesManager.favorites) { favorite in
@@ -55,12 +62,44 @@ struct SettingsView: View {
                         }
                     }
                 }
+
+                Section(header: Text(L10n.Settings.about)) {
+                    Link(destination: URL(string: "https://developer.entur.org/")!) {
+                        HStack {
+                            Text(L10n.Settings.enturAttribution)
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Image(systemName: "arrow.up.right.square")
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    Button {
+                        showPrivacySheet = true
+                    } label: {
+                        HStack {
+                            Text(L10n.Settings.privacyTitle)
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    HStack {
+                        Text(L10n.Settings.version)
+                        Spacer()
+                        Text(appVersionText)
+                            .foregroundColor(.secondary)
+                    }
+                }
             }
-            .navigationTitle("Innstillinger")
+            .navigationTitle(L10n.Settings.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Ferdig") {
+                    Button(L10n.Settings.done) {
                         dismiss()
                     }
                 }
@@ -73,6 +112,25 @@ struct SettingsView: View {
             .sheet(item: $editingFavorite) { favorite in
                 EditFavoriteView(favorite: favorite)
             }
+            .sheet(isPresented: $showPrivacySheet) {
+                NavigationStack {
+                    ScrollView {
+                        Text(L10n.Settings.privacyBody)
+                            .font(.body)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                    }
+                    .navigationTitle(L10n.Settings.privacyTitle)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .navigationBarTrailing) {
+                            Button(L10n.Settings.privacyClose) {
+                                showPrivacySheet = false
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -80,4 +138,5 @@ struct SettingsView: View {
 #Preview {
     SettingsView()
         .environmentObject(UserSettings())
+        .environmentObject(FavoritesManager())
 }

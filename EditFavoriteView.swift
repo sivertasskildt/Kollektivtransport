@@ -4,32 +4,32 @@ import MapKit
 struct EditFavoriteView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var favoritesManager: FavoritesManager
-    
+
     let originalFavorite: FavoriteLocation
-    
+
     @State private var name: String
     @State private var selectedType: FavoriteType
     @State private var coordinate: CLLocationCoordinate2D
-    
+
     @State private var searchQuery = ""
-    @State private var searchResults: [MKMapItem] = []
-    
+    @StateObject private var searchService = PlaceSearchService()
+
     init(favorite: FavoriteLocation) {
         self.originalFavorite = favorite
         _name = State(initialValue: favorite.name)
         _selectedType = State(initialValue: favorite.type)
         _coordinate = State(initialValue: favorite.coordinate)
     }
-    
+
     var body: some View {
         NavigationStack {
             Form {
-                Section(header: Text("Sted")) {
-                    TextField("Navn på favoritt", text: $name)
+                Section(header: Text(L10n.Favorites.placeSection)) {
+                    TextField(L10n.Favorites.namePlaceholder, text: $name)
                 }
-                
-                Section(header: Text("Kategori")) {
-                    Picker("Kategori", selection: $selectedType) {
+
+                Section(header: Text(L10n.Favorites.categorySection)) {
+                    Picker(L10n.Favorites.categorySection, selection: $selectedType) {
                         ForEach(FavoriteType.allCases) { type in
                             HStack {
                                 Image(systemName: type.iconName)
@@ -40,54 +40,64 @@ struct EditFavoriteView: View {
                     }
                     .pickerStyle(.inline)
                 }
-                
-                Section(header: Text("Endre lokasjon"), footer: Text("Søk for å oppdatere posisjonen til favoritten.")) {
-                    TextField("Søk etter ny adresse/sted", text: $searchQuery)
-                        .onChange(of: searchQuery) { _, newValue in
-                            performSearch(query: newValue)
+
+                Section(
+                    header: Text(L10n.Favorites.changeLocationSection),
+                    footer: Text(L10n.Favorites.changeLocationFooter)
+                ) {
+                    HStack {
+                        TextField(L10n.Favorites.searchAddressPlaceholder, text: $searchQuery)
+                            .onChange(of: searchQuery) { _, newValue in
+                                let near = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+                                searchService.updateQuery(newValue, near: near)
+                            }
+                        if searchService.isSearching {
+                            ProgressView()
                         }
-                    
-                    if !searchResults.isEmpty {
-                        ForEach(searchResults, id: \.self) { item in
+                    }
+
+                    if let errorMessage = searchService.errorMessage {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundColor(.red)
+                    }
+
+                    if !searchService.suggestions.isEmpty {
+                        ForEach(searchService.suggestions, id: \.self) { completion in
                             Button {
-                                if let newCoord = item.placemark.location?.coordinate {
-                                    coordinate = newCoord
-                                    if name == originalFavorite.name || name.isEmpty {
-                                        name = item.name ?? name
-                                    }
-                                    searchQuery = ""
-                                    searchResults = []
-                                }
+                                selectCompletion(completion)
                             } label: {
-                                VStack(alignment: .leading) {
-                                    Text(item.name ?? "Ukjent sted")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(completion.title)
                                         .foregroundColor(.primary)
-                                    Text(item.placemark.title ?? "")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
+                                    if !completion.subtitle.isEmpty {
+                                        Text(completion.subtitle)
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                
+
                 if coordinate.latitude != originalFavorite.latitude || coordinate.longitude != originalFavorite.longitude {
                     Section {
-                        Text("Lokasjon er oppdatert! Husk å lagre.")
+                        Text(L10n.Favorites.locationUpdatedHint)
                             .foregroundColor(.green)
                     }
                 }
             }
-            .navigationTitle("Rediger favoritt")
+            .navigationTitle(L10n.Favorites.editTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Avbryt") {
+                    Button(L10n.Favorites.cancel) {
                         dismiss()
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Lagre") {
+                    Button(L10n.Favorites.save) {
                         saveChanges()
                     }
                     .bold()
@@ -96,31 +106,34 @@ struct EditFavoriteView: View {
             }
         }
     }
-    
+
+    private func selectCompletion(_ completion: MKLocalSearchCompletion) {
+        Task {
+            guard let item = await searchService.resolve(completion) else {
+                return
+            }
+            let newCoord = item.placemark.coordinate
+            guard CLLocationCoordinate2DIsValid(newCoord) else {
+                return
+            }
+            coordinate = newCoord
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if name == originalFavorite.name || trimmedName.isEmpty {
+                name = item.name ?? completion.title
+            }
+            searchQuery = ""
+            searchService.clear()
+        }
+    }
+
     private func saveChanges() {
         var updated = originalFavorite
         updated.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.type = selectedType
         updated.latitude = coordinate.latitude
         updated.longitude = coordinate.longitude
-        
+
         favoritesManager.update(updated)
         dismiss()
-    }
-    
-    private func performSearch(query: String) {
-        guard !query.isEmpty else {
-            searchResults = []
-            return
-        }
-        
-        let request = MKLocalSearch.Request()
-        request.naturalLanguageQuery = query
-        
-        let search = MKLocalSearch(request: request)
-        search.start { response, error in
-            guard let response = response else { return }
-            self.searchResults = Array(response.mapItems.prefix(5))
-        }
     }
 }

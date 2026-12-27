@@ -8,32 +8,59 @@ final class LocationManager: NSObject, ObservableObject, CLLocationManagerDelega
     
     @Published var location: CLLocation?
     @Published var authorizationStatus: CLAuthorizationStatus = .notDetermined
-    
+
+    var isAuthorizationDenied: Bool {
+        authorizationStatus == .denied || authorizationStatus == .restricted
+    }
+
     override init() {
         super.init()
+        self.authorizationStatus = manager.authorizationStatus
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyBest
-        manager.distanceFilter = 50 // Oppdater kun når man har beveget seg minst 50 meter (hindrer spam)
+        manager.distanceFilter = 25 // Oppdater når man har beveget seg minst 25 meter
     }
-    
+
     func requestAuthorization() {
         manager.requestWhenInUseAuthorization()
     }
-    
+
     func startUpdating() {
         manager.startUpdatingLocation()
     }
-    
-    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        if let lastLocation = locations.last {
-            self.location = lastLocation
+
+    func stopUpdating() {
+        manager.stopUpdatingLocation()
+    }
+
+    func requestSingleUpdate() {
+        manager.requestLocation()
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let lastLocation = locations.last else { return }
+        Task { @MainActor [weak self] in
+            self?.location = lastLocation
         }
     }
-    
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        self.authorizationStatus = manager.authorizationStatus
-        if authorizationStatus == .authorizedWhenInUse || authorizationStatus == .authorizedAlways {
-            startUpdating()
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        print("LocationManager failed with error: \(error.localizedDescription)")
+    }
+
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let status = manager.authorizationStatus
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.authorizationStatus = status
+            switch status {
+            case .authorizedWhenInUse, .authorizedAlways:
+                self.startUpdating()
+            case .denied, .restricted:
+                self.stopUpdating()
+            default:
+                break
+            }
         }
     }
 }

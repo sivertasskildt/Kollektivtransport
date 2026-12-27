@@ -10,7 +10,7 @@ import CoreLocation
 public typealias PreciseWalkTimeProvider = @Sendable (CLLocation, TransitStop) async throws -> TimeInterval
 
 /// Protocol defining the interface for the active routing algorithm.
-public protocol ActiveRoutingProtocol {
+public protocol ActiveRoutingProtocol: Sendable {
     /// Finds the optimal transit stop to walk to based on the current position, walking speed, and a list of upcoming stops.
     ///
     /// - Parameters:

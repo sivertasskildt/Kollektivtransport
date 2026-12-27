@@ -14,12 +14,12 @@ struct OnboardingView: View {
                     .foregroundColor(.blue)
                     .padding(.bottom, 8)
                 
-                Text("Velkommen til\nActive Transit")
+                Text(L10n.Onboarding.welcomeTitle)
                     .font(.largeTitle)
                     .fontWeight(.bold)
                     .multilineTextAlignment(.center)
                 
-                Text("Kollektiv-appen som hjelper deg å nå målet raskest mulig, samtidig som du får gått mest mulig.")
+                Text(L10n.Onboarding.welcomeSubtitle)
                     .font(.body)
                     .multilineTextAlignment(.center)
                     .foregroundColor(.secondary)
@@ -28,19 +28,19 @@ struct OnboardingView: View {
             
             // Innstillinger-kort
             VStack(alignment: .leading, spacing: 16) {
-                Text("Hvor raskt går du?")
+                Text(L10n.Onboarding.walkingSpeedQuestion)
                     .font(.headline)
                     .padding(.bottom, 4)
                 
-                Picker("Hvor raskt går du?", selection: $userSettings.walkingSpeed) {
-                    Text("Rolig (1.0 m/s)").tag(1.0)
-                    Text("Normal (1.4 m/s)").tag(1.4)
-                    Text("Rask (1.8 m/s)").tag(1.8)
+                Picker(L10n.Onboarding.walkingSpeedQuestion, selection: $userSettings.walkingSpeed) {
+                    Text(L10n.Onboarding.speedSlow).tag(1.0)
+                    Text(L10n.Onboarding.speedNormal).tag(1.4)
+                    Text(L10n.Onboarding.speedFast).tag(1.8)
                 }
                 .pickerStyle(.wheel)
                 .frame(height: 120)
                 
-                Text("Dette brukes til å beregne hvor langt du rekker å gå før bussen kommer.")
+                Text(L10n.Onboarding.walkingSpeedExplanation)
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
@@ -59,7 +59,7 @@ struct OnboardingView: View {
                     userSettings.hasCompletedOnboarding = true
                 }
             }) {
-                Text("Kom i gang")
+                Text(L10n.Onboarding.getStarted)
                     .font(.headline)
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)

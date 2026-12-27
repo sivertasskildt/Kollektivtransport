@@ -18,8 +18,30 @@ public struct TransitTrip: Identifiable, Equatable, Hashable, Sendable {
     public let destinationName: String?
     /// The legs that make up this transit trip.
     public let transitLegs: [TransitLeg]
+    /// Total walking distance in meters reported by Entur, if available.
+    public let walkDistanceMeters: Double?
     
-    public init(id: String = UUID().uuidString, expectedStartTime: Date, expectedEndTime: Date, mainServiceJourneyId: String, description: String, mode: TransitMode, destinationName: String?, transitLegs: [TransitLeg] = []) {
+    /// Whether this trip consists solely of walking with no transit legs.
+    public var isWalkOnly: Bool {
+        mode == .foot && transitLegs.isEmpty
+    }
+    
+    /// Total trip duration rounded to the nearest minute (at least 1 minute).
+    public var durationMinutes: Int {
+        max(1, Int(round(expectedEndTime.timeIntervalSince(expectedStartTime) / 60)))
+    }
+    
+    public init(
+        id: String = UUID().uuidString,
+        expectedStartTime: Date,
+        expectedEndTime: Date,
+        mainServiceJourneyId: String,
+        description: String,
+        mode: TransitMode,
+        destinationName: String?,
+        transitLegs: [TransitLeg] = [],
+        walkDistanceMeters: Double? = nil
+    ) {
         self.id = id
         self.expectedStartTime = expectedStartTime
         self.expectedEndTime = expectedEndTime
@@ -28,5 +50,6 @@ public struct TransitTrip: Identifiable, Equatable, Hashable, Sendable {
         self.mode = mode
         self.destinationName = destinationName
         self.transitLegs = transitLegs
+        self.walkDistanceMeters = walkDistanceMeters
     }
 }

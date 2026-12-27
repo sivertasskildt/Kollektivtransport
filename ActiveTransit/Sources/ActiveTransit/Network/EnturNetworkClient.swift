@@ -2,7 +2,7 @@ import Foundation
 import CoreLocation
 
 /// A network client that communicates with the Entur Journey Planner GraphQL API.
-public final class EnturNetworkClient: EnturClientProtocol {
+public final class EnturNetworkClient: EnturClientProtocol, Sendable {
     private let clientName: String
     private let urlSession: URLSession
     private let endpointURL = URL(string: "https://api.entur.io/journey-planner/v3/graphql")!
@@ -16,6 +16,17 @@ public final class EnturNetworkClient: EnturClientProtocol {
     /// lengre gange til et fjernere stopp (men tidligere ankomst) kommer med i svaret.
     static let numTripPatterns = 8
     
+    /// Fallback-søkevindu (i minutter) hvis Enturs korte standardvindu ikke gir noen ruter
+    /// (for eksempel sent på natten når neste avgang går først tidlig neste morgen).
+    static let fallbackSearchWindowMinutes = 720
+    
+    /// Maks tid (i sekunder) en ren gåtur kan være tregere enn raskeste kollektivreise
+    /// for å fortsatt bli inkludert i resultatlisten.
+    static let maxWalkOnlyOverheadSeconds: TimeInterval = 300
+    
+    /// Timeout per GraphQL-forespørsel.
+    static let requestTimeoutSeconds: TimeInterval = 15
+    
     /// Initializes a new `EnturNetworkClient`.
     /// - Parameters:
     ///   - clientName: The `ET-Client-Name` header required by Entur (format: "company-application").
@@ -26,95 +37,92 @@ public final class EnturNetworkClient: EnturClientProtocol {
     }
     
     public func fetchSubsequentStops(for serviceJourneyId: String) async throws -> [TransitStop] {
+        try await fetchSubsequentStops(for: serviceJourneyId, referenceDate: Date())
+    }
+    
+    public func fetchSubsequentStops(for serviceJourneyId: String, referenceDate: Date) async throws -> [TransitStop] {
         let query = """
-        query getServiceJourney($id: String!, $today: Date, $yesterday: Date) {
+        query getServiceJourney($id: String!, $yesterday: Date, $today: Date, $tomorrow: Date) {
           serviceJourney(id: $id) {
             id
-            callsToday: estimatedCalls(date: $today) {
-              expectedArrivalTime
-              quay { id name latitude longitude }
-            }
             callsYesterday: estimatedCalls(date: $yesterday) {
               expectedArrivalTime
+              expectedDepartureTime
+              forBoarding
+              cancellation
+              quay { id name latitude longitude }
+            }
+            callsToday: estimatedCalls(date: $today) {
+              expectedArrivalTime
+              expectedDepartureTime
+              forBoarding
+              cancellation
+              quay { id name latitude longitude }
+            }
+            callsTomorrow: estimatedCalls(date: $tomorrow) {
+              expectedArrivalTime
+              expectedDepartureTime
+              forBoarding
+              cancellation
               quay { id name latitude longitude }
             }
           }
         }
         """
         
+        var osloCalendar = Calendar(identifier: .gregorian)
+        let osloTimeZone = TimeZone(identifier: "Europe/Oslo")!
+        osloCalendar.timeZone = osloTimeZone
+        
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = osloTimeZone
+        formatter.calendar = osloCalendar
         formatter.dateFormat = "yyyy-MM-dd"
         
-        let todayStr = formatter.string(from: Date())
-        let yesterdayStr = formatter.string(from: Date().addingTimeInterval(-86400))
+        let yesterdayDate = osloCalendar.date(byAdding: .day, value: -1, to: referenceDate)!
+        let tomorrowDate = osloCalendar.date(byAdding: .day, value: 1, to: referenceDate)!
         
         let variables: [String: Any] = [
             "id": serviceJourneyId,
-            "today": todayStr,
-            "yesterday": yesterdayStr
-        ]
-        let requestBody: [String: Any] = [
-            "query": query,
-            "variables": variables
+            "yesterday": formatter.string(from: yesterdayDate),
+            "today": formatter.string(from: referenceDate),
+            "tomorrow": formatter.string(from: tomorrowDate)
         ]
         
-        var request = URLRequest(url: endpointURL)
-        request.httpMethod = "POST"
-        request.setValue(clientName, forHTTPHeaderField: "ET-Client-Name")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let payload: GraphQLData = try await executeGraphQL(query: query, variables: variables)
         
-        do {
-            request.httpBody = try JSONSerialization.data(withJSONObject: requestBody)
-        } catch {
-            throw ActiveTransitError.networkError(error)
-        }
-        
-        let (data, response) = try await urlSession.data(for: request)
-        
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200...299).contains(httpResponse.statusCode) else {
-            throw ActiveTransitError.invalidResponse
-        }
-        
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        
-        let graphQLResponse: GraphQLResponse
-        do {
-            graphQLResponse = try decoder.decode(GraphQLResponse.self, from: data)
-        } catch {
-            throw ActiveTransitError.decodingError(error)
-        }
-        
-        if let errors = graphQLResponse.errors, !errors.isEmpty {
-            throw ActiveTransitError.graphQLError(errors.first?.message ?? "Unknown GraphQL Error")
-        }
-        
-        guard let serviceJourney = graphQLResponse.data?.serviceJourney else {
+        guard let serviceJourney = payload.serviceJourney else {
             throw ActiveTransitError.invalidServiceJourney
         }
         
-        // Plukk den listen som faktisk har data (løser natt-ruter problemet)
-        let calls = (serviceJourney.callsToday ?? []).isEmpty ? (serviceJourney.callsYesterday ?? []) : (serviceJourney.callsToday ?? [])
+        let candidateLists: [[TransitStop]] = [
+            serviceJourney.callsYesterday,
+            serviceJourney.callsToday,
+            serviceJourney.callsTomorrow
+        ].compactMap { calls in
+            guard let calls, !calls.isEmpty else { return nil }
+            let mapped = calls.compactMap { call -> TransitStop? in
+                guard let arrival = call.expectedArrivalTime ?? call.expectedDepartureTime else { return nil }
+                return TransitStop(
+                    id: call.quay.id,
+                    name: call.quay.name,
+                    latitude: call.quay.latitude,
+                    longitude: call.quay.longitude,
+                    expectedArrivalTime: arrival,
+                    expectedDepartureTime: call.expectedDepartureTime,
+                    forBoarding: call.forBoarding ?? true,
+                    isCancelled: call.cancellation ?? false
+                )
+            }
+            return mapped.isEmpty ? nil : mapped
+        }
         
-        if calls.isEmpty {
+        guard let bestStops = Self.selectBestStopsList(from: candidateLists, referenceDate: referenceDate) else {
             throw ActiveTransitError.invalidServiceJourney
         }
         
-        // Map to Domain Models
-        let stops = calls.compactMap { call -> TransitStop? in
-            guard let expectedArrivalTime = call.expectedArrivalTime else { return nil }
-            return TransitStop(
-                id: call.quay.id,
-                name: call.quay.name,
-                latitude: call.quay.latitude,
-                longitude: call.quay.longitude,
-                expectedArrivalTime: expectedArrivalTime
-            )
-        }
-        
-        return stops
+        return bestStops
     }
     
     public func fetchNearestActiveServiceJourney(currentLocation: CLLocation) async throws -> String? {
@@ -143,44 +151,9 @@ public final class EnturNetworkClient: EnturClientProtocol {
             "lon": currentLocation.coordinate.longitude
         ]
         
-        let requestBody: [String: Any] = [
-            "query": query,
-            "variables": variables
-        ]
+        let payload: NearestData = try await executeGraphQL(query: query, variables: variables)
         
-        var request = URLRequest(url: endpointURL)
-        request.httpMethod = "POST"
-        request.setValue(clientName, forHTTPHeaderField: "ET-Client-Name")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        
-        do {
-            request.httpBody = try JSONSerialization.data(withJSONObject: requestBody)
-        } catch {
-            throw ActiveTransitError.networkError(error)
-        }
-        
-        let (data, response) = try await urlSession.data(for: request)
-        
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200...299).contains(httpResponse.statusCode) else {
-            throw ActiveTransitError.invalidResponse
-        }
-        
-        let decoder = JSONDecoder()
-        
-        let nearestResponse: NearestGraphQLResponse
-        do {
-            nearestResponse = try decoder.decode(NearestGraphQLResponse.self, from: data)
-        } catch {
-            throw ActiveTransitError.decodingError(error)
-        }
-        
-        if let errors = nearestResponse.errors, !errors.isEmpty {
-            throw ActiveTransitError.graphQLError(errors.first?.message ?? "Unknown GraphQL Error")
-        }
-        
-        let edges = nearestResponse.data?.nearest?.edges ?? []
+        let edges = payload.nearest?.edges ?? []
         for edge in edges {
             if let calls = edge.node.place.estimatedCalls, let firstCall = calls.first {
                 return firstCall.serviceJourney.id
@@ -191,27 +164,57 @@ public final class EnturNetworkClient: EnturClientProtocol {
     }
     
     public func fetchTrips(from: CLLocationCoordinate2D, to: CLLocationCoordinate2D, walkingSpeed: Double) async throws -> [TransitTrip] {
+        let initialTrips = try await performTripQuery(
+            from: from,
+            to: to,
+            walkingSpeed: walkingSpeed,
+            searchWindow: nil
+        )
+        
+        if !initialTrips.isEmpty {
+            return initialTrips
+        }
+        
+        return try await performTripQuery(
+            from: from,
+            to: to,
+            walkingSpeed: walkingSpeed,
+            searchWindow: Self.fallbackSearchWindowMinutes
+        )
+    }
+    
+    private func performTripQuery(
+        from: CLLocationCoordinate2D,
+        to: CLLocationCoordinate2D,
+        walkingSpeed: Double,
+        searchWindow: Int?
+    ) async throws -> [TransitTrip] {
         let query = """
-        query getTrip($fromLat: Float!, $fromLon: Float!, $toLat: Float!, $toLon: Float!, $walkSpeed: Float!, $walkReluctance: Float!, $numTripPatterns: Int!) {
+        query getTrip($fromLat: Float!, $fromLon: Float!, $toLat: Float!, $toLon: Float!, $walkSpeed: Float!, $walkReluctance: Float!, $numTripPatterns: Int!, $searchWindow: Int) {
           trip(
             from: {coordinates: {latitude: $fromLat, longitude: $fromLon}}
             to: {coordinates: {latitude: $toLat, longitude: $toLon}}
             numTripPatterns: $numTripPatterns
             walkSpeed: $walkSpeed
             walkReluctance: $walkReluctance
+            searchWindow: $searchWindow
           ) {
             tripPatterns {
               expectedStartTime
               expectedEndTime
+              walkDistance
               legs {
                 mode
+                distance
                 expectedStartTime
                 expectedEndTime
                 fromPlace {
                   name
+                  quay { id }
                 }
                 toPlace {
                   name
+                  quay { id }
                 }
                 line {
                   publicCode
@@ -226,7 +229,7 @@ public final class EnturNetworkClient: EnturClientProtocol {
         }
         """
         
-        let variables: [String: Any] = [
+        var variables: [String: Any] = [
             "fromLat": from.latitude,
             "fromLon": from.longitude,
             "toLat": to.latitude,
@@ -235,48 +238,16 @@ public final class EnturNetworkClient: EnturClientProtocol {
             "walkReluctance": Self.walkReluctance,
             "numTripPatterns": Self.numTripPatterns
         ]
-        
-        let requestBody: [String: Any] = [
-            "query": query,
-            "variables": variables
-        ]
-        
-        var request = URLRequest(url: endpointURL)
-        request.httpMethod = "POST"
-        request.setValue(clientName, forHTTPHeaderField: "ET-Client-Name")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        
-        do {
-            request.httpBody = try JSONSerialization.data(withJSONObject: requestBody)
-        } catch {
-            throw ActiveTransitError.networkError(error)
+        if let searchWindow {
+            variables["searchWindow"] = searchWindow
         }
         
-        let (data, response) = try await urlSession.data(for: request)
-        
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200...299).contains(httpResponse.statusCode) else {
-            throw ActiveTransitError.invalidResponse
-        }
-        
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        
-        let tripResponse: TripGraphQLResponse
-        do {
-            tripResponse = try decoder.decode(TripGraphQLResponse.self, from: data)
-        } catch {
-            throw ActiveTransitError.decodingError(error)
-        }
-        
-        if let errors = tripResponse.errors, !errors.isEmpty {
-            throw ActiveTransitError.graphQLError(errors.first?.message ?? "Unknown GraphQL Error")
-        }
-        
-        let patterns = tripResponse.data?.trip?.tripPatterns ?? []
+        let payload: TripData = try await executeGraphQL(query: query, variables: variables)
+        let patterns = payload.trip?.tripPatterns ?? []
         
         var trips: [TransitTrip] = []
+        var bestWalkTrip: TransitTrip?
+        
         for pattern in patterns {
             // Extract all transit legs
             let transitLegs = pattern.legs.compactMap { leg -> TransitLeg? in
@@ -289,12 +260,31 @@ public final class EnturNetworkClient: EnturClientProtocol {
                     mode: leg.mode,
                     description: name,
                     expectedStartTime: leg.expectedStartTime,
-                    expectedEndTime: leg.expectedEndTime
+                    expectedEndTime: leg.expectedEndTime,
+                    startQuayId: leg.fromPlace?.quay?.id,
+                    destinationQuayId: leg.toPlace?.quay?.id
                 )
             }
             
-            // Need at least one transit leg to proceed
+            // Handle walk-only patterns separately
             guard let firstLeg = transitLegs.first else {
+                let walkTrip = TransitTrip(
+                    expectedStartTime: pattern.expectedStartTime,
+                    expectedEndTime: pattern.expectedEndTime,
+                    mainServiceJourneyId: "walk-only",
+                    description: "Gå hele veien",
+                    mode: .foot,
+                    destinationName: pattern.legs.last?.toPlace?.name,
+                    transitLegs: [],
+                    walkDistanceMeters: pattern.walkDistance
+                )
+                if let currentBest = bestWalkTrip {
+                    if walkTrip.expectedEndTime < currentBest.expectedEndTime {
+                        bestWalkTrip = walkTrip
+                    }
+                } else {
+                    bestWalkTrip = walkTrip
+                }
                 continue
             }
             
@@ -308,7 +298,8 @@ public final class EnturNetworkClient: EnturClientProtocol {
                 description: firstLeg.description,
                 mode: firstLeg.mode,
                 destinationName: finalDestName,
-                transitLegs: transitLegs
+                transitLegs: transitLegs,
+                walkDistanceMeters: pattern.walkDistance
             )
             
             // Deduplicate by mainServiceJourneyId: keep the one that arrives earliest
@@ -321,17 +312,121 @@ public final class EnturNetworkClient: EnturClientProtocol {
             }
         }
         
+        // Include walk-only option only when competitive (<= 5 min slower than fastest transit)
+        // or when no transit trips exist.
+        if let walkTrip = bestWalkTrip {
+            if let earliestTransitEnd = trips.map(\.expectedEndTime).min() {
+                if walkTrip.expectedEndTime <= earliestTransitEnd.addingTimeInterval(Self.maxWalkOnlyOverheadSeconds) {
+                    trips.append(walkTrip)
+                }
+            } else {
+                trips.append(walkTrip)
+            }
+        }
+        
         // Sort trips by arrival time (expectedEndTime)
         trips.sort { $0.expectedEndTime < $1.expectedEndTime }
         
         return trips
     }
+    
+    // MARK: - Helpers
+    
+    private func executeGraphQL<T: Decodable>(
+        query: String,
+        variables: [String: Any],
+        dateDecodingStrategy: JSONDecoder.DateDecodingStrategy = .iso8601
+    ) async throws -> T {
+        let requestBody: [String: Any] = [
+            "query": query,
+            "variables": variables
+        ]
+        
+        var request = URLRequest(url: endpointURL)
+        request.httpMethod = "POST"
+        request.timeoutInterval = Self.requestTimeoutSeconds
+        request.setValue(clientName, forHTTPHeaderField: "ET-Client-Name")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        
+        do {
+            request.httpBody = try JSONSerialization.data(withJSONObject: requestBody)
+        } catch {
+            throw ActiveTransitError.networkError(error)
+        }
+        
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await urlSession.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
+            throw CancellationError()
+        } catch {
+            throw ActiveTransitError.networkError(error)
+        }
+        
+        guard let httpResponse = response as? HTTPURLResponse,
+              (200...299).contains(httpResponse.statusCode) else {
+            throw ActiveTransitError.invalidResponse
+        }
+        
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = dateDecodingStrategy
+        
+        let envelope: GraphQLEnvelope<T>
+        do {
+            envelope = try decoder.decode(GraphQLEnvelope<T>.self, from: data)
+        } catch {
+            throw ActiveTransitError.decodingError(error)
+        }
+        
+        if let errors = envelope.errors, !errors.isEmpty {
+            throw ActiveTransitError.graphQLError(errors.first?.message ?? "Unknown GraphQL Error")
+        }
+        
+        guard let payload = envelope.data else {
+            throw ActiveTransitError.invalidResponse
+        }
+        
+        return payload
+    }
+    
+    private static func selectBestStopsList(from lists: [[TransitStop]], referenceDate: Date) -> [TransitStop]? {
+        guard !lists.isEmpty else { return nil }
+        
+        func interval(for stops: [TransitStop]) -> (first: Date, last: Date) {
+            let firstStop = stops[0]
+            let lastStop = stops[stops.count - 1]
+            let firstTime = min(firstStop.expectedArrivalTime, firstStop.expectedDepartureTime ?? firstStop.expectedArrivalTime)
+            let lastTime = max(lastStop.expectedArrivalTime, lastStop.expectedDepartureTime ?? lastStop.expectedArrivalTime)
+            return (firstTime, lastTime)
+        }
+        
+        func distance(from date: Date, to interval: (first: Date, last: Date)) -> TimeInterval {
+            if date < interval.first {
+                return interval.first.timeIntervalSince(date)
+            } else if date > interval.last {
+                return date.timeIntervalSince(interval.last)
+            } else {
+                return 0
+            }
+        }
+        
+        let activeLists = lists.filter { interval(for: $0).last >= referenceDate }
+        let pool = activeLists.isEmpty ? lists : activeLists
+        
+        return pool.min { lhs, rhs in
+            distance(from: referenceDate, to: interval(for: lhs)) < distance(from: referenceDate, to: interval(for: rhs))
+        }
+    }
 }
 
 // MARK: - Internal DTOs
 
-fileprivate struct GraphQLResponse: Codable {
-    let data: GraphQLData?
+fileprivate struct GraphQLEnvelope<T: Decodable>: Decodable {
+    let data: T?
     let errors: [GraphQLError]?
 }
 
@@ -340,11 +435,6 @@ fileprivate struct GraphQLData: Codable {
 }
 
 // Nearest DTOs
-fileprivate struct NearestGraphQLResponse: Codable {
-    let data: NearestData?
-    let errors: [GraphQLError]?
-}
-
 fileprivate struct NearestData: Codable {
     let nearest: NearestConnection?
 }
@@ -375,16 +465,12 @@ fileprivate struct NearestServiceJourney: Codable {
 
 fileprivate struct ServiceJourney: Codable {
     let id: String
-    let callsToday: [EstimatedCall]?
     let callsYesterday: [EstimatedCall]?
+    let callsToday: [EstimatedCall]?
+    let callsTomorrow: [EstimatedCall]?
 }
 
 // Trip DTOs
-fileprivate struct TripGraphQLResponse: Codable {
-    let data: TripData?
-    let errors: [GraphQLError]?
-}
-
 fileprivate struct TripData: Codable {
     let trip: TripConnection?
 }
@@ -396,11 +482,13 @@ fileprivate struct TripConnection: Codable {
 fileprivate struct TripPattern: Codable {
     let expectedStartTime: Date
     let expectedEndTime: Date
+    let walkDistance: Double?
     let legs: [TripLeg]
 }
 
 fileprivate struct TripLeg: Codable {
     let mode: TransitMode
+    let distance: Double?
     let expectedStartTime: Date?
     let expectedEndTime: Date?
     let line: TripLine?
@@ -411,6 +499,11 @@ fileprivate struct TripLeg: Codable {
 
 fileprivate struct TripPlace: Codable {
     let name: String
+    let quay: TripQuay?
+}
+
+fileprivate struct TripQuay: Codable {
+    let id: String
 }
 
 fileprivate struct TripLine: Codable {
@@ -424,6 +517,9 @@ fileprivate struct TripServiceJourney: Codable {
 
 fileprivate struct EstimatedCall: Codable {
     let expectedArrivalTime: Date?
+    let expectedDepartureTime: Date?
+    let forBoarding: Bool?
+    let cancellation: Bool?
     let quay: Quay
 }
 

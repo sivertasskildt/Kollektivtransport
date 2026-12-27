@@ -1,306 +1,63 @@
 import SwiftUI
 import MapKit
 import ActiveTransit
-
-enum SearchFocus: Hashable {
-    case from
-    case to
-}
+import UIKit
 
 struct TripPlannerView: View {
-    @Namespace var mapScope
-    @State private var position: MapCameraPosition = .userLocation(fallback: .automatic)
-    
-    @State private var startCoordinate: CLLocationCoordinate2D?
-    @State private var startName: String = "Min posisjon"
-    @State private var searchQueryFrom = ""
-    
-    @State private var destinationCoordinate: CLLocationCoordinate2D?
-    @State private var destinationName: String = "Valgt sted"
-    @State private var searchQueryTo = ""
-    
-    @State private var trips: [TransitTrip] = []
-    @State private var isLoadingTrips = false
-    @State private var errorMessage: String?
-    
-    // For navigation to TransitMapView
-    @State private var selectedTrip: TransitTrip?
-    
-    // For Search
-    @State private var searchResults: [MKMapItem] = []
-    @State private var searchTask: Task<Void, Never>?
+    @Namespace private var mapScope
+    @StateObject private var viewModel = TripPlannerViewModel()
     @FocusState private var searchFocus: SearchFocus?
-    
-    private let router = ActiveTransitRouter(enturClientName: "kollektiv-ios-app")
+
+    @Environment(\.transitRouter) private var transitRouter
+    @Environment(\.openURL) private var openURL
     @EnvironmentObject private var locationManager: LocationManager
     @EnvironmentObject private var userSettings: UserSettings
     @EnvironmentObject private var favoritesManager: FavoritesManager
-    
+
     @State private var showSettings = false
     @State private var showSaveFavoriteSheet = false
-    @State private var isEditingStartLocation = false
-    @State private var showTripListSheet = false
-    
+
     var body: some View {
         NavigationStack {
             ZStack(alignment: .top) {
-                // Map
-                MapReader { reader in
-                    Map(position: $position, scope: mapScope) {
-                        UserAnnotation()
-                        
-                        if let start = startCoordinate ?? locationManager.location?.coordinate {
-                            Marker(startName, coordinate: start)
-                                .tint(.green)
-                        }
-                        
-                        if let dest = destinationCoordinate {
-                            Marker(destinationName, coordinate: dest)
-                                .tint(.blue)
-                        }
-                    }
-                    .onTapGesture { screenCoordinate in
-                        // Hvis brukeren holder på med et søk, skal trykk på kartet kun lukke tastaturet/søket
-                        if searchFocus != nil || isEditingStartLocation {
-                            withAnimation {
-                                searchFocus = nil
-                                isEditingStartLocation = false
-                            }
-                            return
-                        }
-                        
-                        if let location = reader.convert(screenCoordinate, from: .local) {
-                            withAnimation {
-                                destinationCoordinate = location
-                                destinationName = "Henter adresse..."
-                                searchQueryTo = destinationName
-                                searchFocus = nil
-                                searchResults = []
-                                trips = []
-                                errorMessage = nil
-                                showTripListSheet = true
-                            }
-                            
-                            Task {
-                                let clLocation = CLLocation(latitude: location.latitude, longitude: location.longitude)
-                                if let placemarks = try? await CLGeocoder().reverseGeocodeLocation(clLocation),
-                                   let placemark = placemarks.first {
-                                    // Velg gatenavn (thoroughfare) eller stedsnavn (name)
-                                    let name = placemark.thoroughfare ?? placemark.name ?? "Kartposisjon"
-                                    await MainActor.run {
-                                        // Sjekk at brukeren ikke har trykket på et nytt sted i mellomtiden
-                                        if destinationCoordinate?.latitude == location.latitude && destinationCoordinate?.longitude == location.longitude {
-                                            destinationName = name
-                                            searchQueryTo = name
-                                        }
-                                    }
-                                } else {
-                                    await MainActor.run {
-                                        if destinationCoordinate?.latitude == location.latitude && destinationCoordinate?.longitude == location.longitude {
-                                            destinationName = "Kartposisjon"
-                                            searchQueryTo = "Kartposisjon"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                .ignoresSafeArea()
-                
-                // Floating Search Area
-                VStack(spacing: 8) {
-                    // Collapsed "Fra"-knapp (uten bakgrunn, over søkefeltet)
-                    if !isEditingStartLocation && startCoordinate == nil {
-                        HStack {
-                            Button {
-                                withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
-                                    isEditingStartLocation = true
-                                    searchFocus = .from
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "location.fill")
-                                    Text("Fra: Min posisjon")
-                                }
-                                .font(.subheadline.bold())
-                                .foregroundColor(.blue)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(.ultraThinMaterial)
-                                .cornerRadius(12)
-                                .shadow(color: Color.black.opacity(0.15), radius: 5)
-                            }
-                            Spacer()
-                        }
-                        .padding(.horizontal, 16)
-                    }
-                    
-                    // Floating Search Card (Fra / Til)
-                    VStack(spacing: 0) {
-                        // "Fra" Field (skjult som standard)
-                    if isEditingStartLocation || startCoordinate != nil {
-                        HStack {
-                            Text("Fra:")
-                                .font(.subheadline)
-                                .foregroundColor(.secondary)
-                                .frame(width: 35, alignment: .leading)
-                            
-                            TextField("Min posisjon", text: $searchQueryFrom)
-                                .focused($searchFocus, equals: .from)
-                                .onChange(of: searchQueryFrom) { _, newValue in
-                                    if searchFocus == .from {
-                                        handleSearchChange(newValue)
-                                    }
-                                }
-                                .onSubmit {
-                                    executeImmediateSearch(query: searchQueryFrom, for: .from)
-                                }
-                            
-                            if !searchQueryFrom.isEmpty && searchFocus == .from {
-                                Button {
-                                    searchQueryFrom = ""
-                                    startCoordinate = nil
-                                    startName = "Min posisjon"
-                                    searchResults = []
-                                    withAnimation {
-                                        isEditingStartLocation = false
-                                    }
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundColor(.secondary)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 14)
-                        
-                        Divider()
-                            .padding(.leading, 51)
-                    }
-                    
-                    // "Til" Field (Hovedfokus)
-                    HStack {
-                        Image(systemName: searchFocus == .to ? "magnifyingglass.circle.fill" : "magnifyingglass")
-                            .font(.title3)
-                            .foregroundColor(searchFocus == .to ? .blue : .secondary)
-                            .frame(width: 35, alignment: .leading)
-                        
-                        TextField("Hvor vil du reise?", text: $searchQueryTo)
-                            .focused($searchFocus, equals: .to)
-                            .font(.body)
-                            .onChange(of: searchQueryTo) { _, newValue in
-                                if searchFocus == .to {
-                                    handleSearchChange(newValue)
-                                }
-                            }
-                            .onSubmit {
-                                executeImmediateSearch(query: searchQueryTo, for: .to)
-                            }
-                        
-                        if !searchQueryTo.isEmpty && searchFocus == .to {
-                            Button {
-                                searchQueryTo = ""
-                                destinationCoordinate = nil
-                                destinationName = "Valgt sted"
-                                searchResults = []
-                                showTripListSheet = false
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 14)
-                    
-                    }
-                .background(.ultraThinMaterial)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .shadow(color: Color.black.opacity(0.1), radius: 10, x: 0, y: 5)
-                    .padding(.horizontal)
-                    
-                    // Favorites Chips (Visible when a field is focused)
-                    if searchFocus != nil && !favoritesManager.favorites.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 12) {
-                                ForEach(favoritesManager.favorites) { favorite in
-                                    Button {
-                                        selectFavorite(favorite, for: searchFocus!)
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: favorite.type.iconName)
-                                            Text(favorite.name)
-                                                .font(.subheadline)
-                                                .bold()
-                                        }
-                                        .padding(.vertical, 8)
-                                        .padding(.horizontal, 12)
-                                        .background(Color.blue.opacity(0.15))
-                                        .foregroundColor(.blue)
-                                        .cornerRadius(16)
-                                    }
-                                }
-                            }
-                            .padding(.horizontal)
-                            .padding(.top, 8)
-                        }
-                    }
-                    
-                    // Search Results
-                    if !searchResults.isEmpty && searchFocus != nil {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(searchResults.prefix(5).indices, id: \.self) { index in
-                                let item = searchResults[index]
-                                Button {
-                                    selectSearchResult(item, for: searchFocus!)
-                                } label: {
-                                    VStack(alignment: .leading) {
-                                        Text(item.name ?? "Ukjent sted")
-                                            .font(.body)
-                                        Text(item.placemark.title ?? "")
-                                            .font(.caption)
-                                            .foregroundColor(.secondary)
-                                    }
-                                    .padding(.vertical, 10)
-                                    .padding(.horizontal, 16)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .buttonStyle(.plain)
-                                
-                                if index < min(searchResults.count, 5) - 1 {
-                                    Divider().padding(.horizontal, 16)
-                                }
-                            }
-                        }
-                        .background(.ultraThinMaterial)
-                        .cornerRadius(12)
-                        .padding(.horizontal)
-                        .padding(.top, 8)
-                        .shadow(radius: 10)
-                    }
-                }
-                .padding(.top, 16)
-                .zIndex(2)
-                
-                // Map Controls
-                    VStack(spacing: 16) {
-                        Spacer()
-                        
-                        HStack {
-                            Spacer()
-                            VStack(spacing: 10) {
-                                MapCompass(scope: mapScope)
-                                MapUserLocationButton(scope: mapScope)
-                            }
-                            .buttonBorderShape(.circle)
-                            .padding(.trailing, 16)
-                        }
-                    }
+                mapLayer
+
+                searchOverlay
+                    .padding(.top, 16)
+                    .zIndex(2)
+
+                mapControls
                     .zIndex(3)
-                    .padding(.bottom, 24)
+                    .padding(.bottom, viewModel.showTripListSheet ? 236 : (viewModel.destinationCoordinate != nil && searchFocus == nil ? 80 : 24))
+                    .animation(.easeInOut(duration: 0.25), value: viewModel.showTripListSheet)
+
+                if viewModel.destinationCoordinate != nil && !viewModel.showTripListSheet && searchFocus == nil {
+                    VStack {
+                        Spacer()
+                        Button {
+                            viewModel.showTripListSheet = true
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "tram.fill")
+                                    .foregroundStyle(.tint)
+                                Text(L10n.TripPlanner.showRoutes(to: viewModel.destinationName, count: viewModel.trips.count))
+                                    .lineLimit(1)
+                            }
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 12)
+                            .background(.regularMaterial, in: Capsule())
+                            .shadow(color: Color.black.opacity(0.18), radius: 8, y: 4)
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 20)
+                    }
+                    .zIndex(4)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
-            .navigationTitle("AktivOvergang")
+            .navigationTitle(L10n.TripPlanner.appTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -310,324 +67,682 @@ struct TripPlannerView: View {
                         Image(systemName: "gearshape.fill")
                             .foregroundColor(.primary)
                     }
-                    .accessibilityLabel("Innstillinger")
+                    .accessibilityLabel(L10n.A11y.settings)
                 }
             }
-            .sheet(isPresented: Binding(
-                get: { showTripListSheet },
-                set: { isPresented in
-                    showTripListSheet = isPresented
-                }
-            )) {
-                VStack(spacing: 16) {
-                    if trips.isEmpty && !isLoadingTrips {
-                        VStack(spacing: 12) {
-                            Button(action: searchTrips) {
-                                Text("Søk ruter")
-                                    .font(.headline)
-                                    .foregroundColor(.white)
-                                    .padding()
-                                    .frame(maxWidth: .infinity)
-                                    .background(Color.blue)
-                                    .cornerRadius(12)
-                            }
-                            
-                            Button {
-                                showSaveFavoriteSheet = true
-                            } label: {
-                                Label("Lagre destinasjon som favoritt", systemImage: "star.fill")
-                                    .font(.subheadline)
-                                    .foregroundColor(.blue)
-                                    .padding()
-                                    .frame(maxWidth: .infinity)
-                                    .background(Color.blue.opacity(0.1))
-                                    .cornerRadius(12)
-                            }
-                        }
-                        .padding(.horizontal)
-                        .padding(.top, 24)
-                    } else if isLoadingTrips {
-                        ProgressView("Søker i Entur...")
-                            .padding(.top, 32)
-                        Spacer()
-                    } else {
-                        // List of trips
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text("Velg avgang for Aktiv Overgang:")
-                                .font(.headline)
-                                .padding(.top, 24)
-                                .padding(.horizontal)
-                                .padding(.bottom, 12)
-                            
-                            ScrollView {
-                                VStack(spacing: 12) {
-                                    ForEach(trips) { trip in
-                                        Button {
-                                            let generator = UISelectionFeedbackGenerator()
-                                            generator.selectionChanged()
-                                            selectedTrip = trip
-                                            showTripListSheet = false
-                                        } label: {
-                                            HStack(spacing: 16) {
-                                                Image(systemName: trip.mode.iconName)
-                                                    .font(.title)
-                                                    .foregroundColor(.blue)
-                                                
-                                                VStack(alignment: .leading, spacing: 4) {
-                                                    Text(trip.description)
-                                                        .font(.subheadline)
-                                                        .bold()
-                                                    
-                                                    let bytter = trip.transitLegs.count > 1 ? trip.transitLegs.count - 1 : 0
-                                                    Text(bytter == 0 ? "Direkte" : "\(bytter) bytte(r)")
-                                                        .font(.caption)
-                                                        .padding(.horizontal, 6)
-                                                        .padding(.vertical, 2)
-                                                        .background(Color.secondary.opacity(0.2))
-                                                        .cornerRadius(4)
-                                                }
-                                                
-                                                Spacer()
-                                                
-                                                VStack(alignment: .trailing, spacing: 4) {
-                                                    Text(trip.expectedStartTime.formatted(date: .omitted, time: .shortened))
-                                                        .font(.subheadline)
-                                                        .bold()
-                                                    Text(trip.expectedEndTime.formatted(date: .omitted, time: .shortened))
-                                                        .font(.caption)
-                                                        .foregroundColor(.secondary)
-                                                }
-                                                
-                                                Image(systemName: "chevron.right")
-                                                    .foregroundColor(.gray)
-                                                    .padding(.leading, 4)
-                                            }
-                                            .padding()
-                                            .background(Color(.secondarySystemBackground))
-                                            .cornerRadius(12)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                                .padding(.horizontal)
-                                .padding(.bottom, 24)
-                            }
+            .sheet(isPresented: $viewModel.showTripListSheet) {
+                tripListSheet
+                    .presentationDetents(viewModel.trips.isEmpty ? [.height(220), .medium] : [.medium, .large])
+                    .presentationBackground(.regularMaterial)
+                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                    .interactiveDismissDisabled(false)
+                    .sheet(isPresented: $showSaveFavoriteSheet) {
+                        if let dest = viewModel.destinationCoordinate {
+                            SaveFavoriteView(coordinate: dest, defaultName: viewModel.destinationName)
                         }
                     }
-                    
-                    if let error = errorMessage {
-                        VStack(spacing: 8) {
-                            Text(error)
-                                .foregroundColor(.red)
-                                .font(.caption)
-                            
-                            Button {
-                                searchTrips()
-                            } label: {
-                                Label("Prøv igjen", systemImage: "arrow.clockwise")
-                                    .font(.caption)
-                                    .bold()
-                            }
-                        }
-                    }
-                }
-                .presentationDetents(trips.isEmpty ? [.height(150)] : [.medium, .large])
-                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-                .interactiveDismissDisabled(false)
-                .sheet(isPresented: $showSaveFavoriteSheet) {
-                    if let dest = destinationCoordinate {
-                        SaveFavoriteView(coordinate: dest, defaultName: destinationName)
-                    }
-                }
             }
-            .navigationDestination(item: $selectedTrip) { trip in
-                if let dest = destinationCoordinate {
-                    let startLoc = startCoordinate ?? locationManager.location?.coordinate ?? CLLocationCoordinate2D(latitude: 0, longitude: 0)
-                    TransitMapView(trip: trip, destinationCoordinate: dest, startCoordinate: startLoc)
+            .navigationDestination(item: $viewModel.selectedTrip) { trip in
+                if let dest = viewModel.destinationCoordinate {
+                    TransitMapView(
+                        trip: trip,
+                        destinationCoordinate: dest,
+                        startCoordinate: viewModel.startCoordinate,
+                        startName: viewModel.startName,
+                        destinationName: viewModel.destinationName
+                    )
                 }
             }
             .sheet(isPresented: $showSettings) {
                 SettingsView()
             }
-            .onChange(of: selectedTrip) { _, newValue in
-                if newValue == nil && !trips.isEmpty {
-                    showTripListSheet = true
+            .onChange(of: viewModel.selectedTrip) { _, newValue in
+                if newValue == nil && !viewModel.trips.isEmpty {
+                    viewModel.showTripListSheet = true
                 }
             }
+            .onChange(of: locationManager.location) { _, newLocation in
+                if newLocation != nil,
+                   viewModel.destinationCoordinate != nil,
+                   viewModel.startCoordinate == nil,
+                   viewModel.trips.isEmpty,
+                   !viewModel.isLoadingTrips,
+                   viewModel.errorMessage == L10n.TripPlanner.missingStartLocation {
+                    viewModel.searchTrips(
+                        userLocation: newLocation,
+                        walkingSpeed: userSettings.walkingSpeed
+                    )
+                }
+            }
+            .onChange(of: userSettings.walkingSpeed) { _, newSpeed in
+                guard viewModel.destinationCoordinate != nil else { return }
+                viewModel.searchTrips(
+                    userLocation: locationManager.location,
+                    walkingSpeed: newSpeed
+                )
+            }
             .onAppear {
+                viewModel.configureRouter(transitRouter)
                 locationManager.requestAuthorization()
             }
         }
         .mapScope(mapScope)
     }
-    
-    private func searchTrips() {
-        guard let dest = destinationCoordinate else {
-            errorMessage = "Mangler destinasjon."
-            return
+
+    // MARK: - Map Layer
+
+    private var mapPins: [MapMarkerPin] {
+        var pins: [MapMarkerPin] = []
+        if let start = viewModel.effectiveStartCoordinate(userLocation: locationManager.location) {
+            pins.append(MapMarkerPin(
+                id: "start|\(start.latitude),\(start.longitude)|\(viewModel.startName)",
+                title: viewModel.startName,
+                coordinate: start,
+                tint: .green
+            ))
         }
-        guard let start = startCoordinate ?? locationManager.location?.coordinate else {
-            errorMessage = "Mangler startposisjon."
-            return
+        if let dest = viewModel.destinationCoordinate {
+            let markerTitle = viewModel.destinationName == L10n.TripPlanner.fetchingAddress
+                ? L10n.TripPlanner.selectedPlace
+                : viewModel.destinationName
+            pins.append(MapMarkerPin(
+                id: "dest|\(dest.latitude),\(dest.longitude)|\(markerTitle)",
+                title: markerTitle,
+                coordinate: dest,
+                tint: .blue
+            ))
         }
-        
-        isLoadingTrips = true
-        errorMessage = nil
-        searchFocus = nil
-        
-        let walkingSpeed = userSettings.walkingSpeed
-        
-        Task {
-            do {
-                let fetchedTrips = try await router.fetchTrips(
-                    from: start,
-                    to: dest,
-                    walkingSpeed: walkingSpeed
+        return pins
+    }
+
+    private var mapLayer: some View {
+        MapReader { reader in
+            Map(position: $viewModel.position, scope: mapScope) {
+                UserAnnotation()
+
+                ForEach(mapPins) { pin in
+                    Marker(pin.title, coordinate: pin.coordinate)
+                        .tint(pin.tint)
+                }
+            }
+            .onTapGesture { screenCoordinate in
+                if searchFocus != nil || (viewModel.isEditingStartLocation && viewModel.startCoordinate == nil) {
+                    withAnimation {
+                        searchFocus = nil
+                        if viewModel.startCoordinate == nil {
+                            viewModel.isEditingStartLocation = false
+                        }
+                    }
+                    return
+                }
+
+                if let coordinate = reader.convert(screenCoordinate, from: .local) {
+                    searchFocus = nil
+                    viewModel.handleMapTap(
+                        at: coordinate,
+                        userLocation: locationManager.location,
+                        walkingSpeed: userSettings.walkingSpeed
+                    )
+                }
+            }
+        }
+        .ignoresSafeArea()
+    }
+
+    // MARK: - Floating Search Overlay
+
+    private var searchOverlay: some View {
+        VStack(spacing: 8) {
+            if !viewModel.isEditingStartLocation && viewModel.startCoordinate == nil {
+                HStack {
+                    Button {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
+                            viewModel.isEditingStartLocation = true
+                            searchFocus = .from
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "location.fill")
+                                .foregroundStyle(.tint)
+                            Text(L10n.TripPlanner.fromMyLocation)
+                                .foregroundStyle(.primary)
+                        }
+                        .font(.subheadline.bold())
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.regularMaterial, in: Capsule())
+                        .shadow(color: Color.black.opacity(0.15), radius: 5)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+            }
+
+            searchCard
+
+            if locationManager.isAuthorizationDenied && viewModel.startCoordinate == nil {
+                locationDeniedBanner
+                    .padding(.horizontal)
+            }
+
+            if let focus = searchFocus, !favoritesManager.favorites.isEmpty {
+                favoritesRow(for: focus)
+            }
+
+            if let focus = searchFocus {
+                SearchSuggestionsView(
+                    searchService: viewModel.searchService,
+                    onSelect: { completion in
+                        searchFocus = nil
+                        viewModel.selectCompletion(
+                            completion,
+                            for: focus,
+                            userLocation: locationManager.location,
+                            walkingSpeed: userSettings.walkingSpeed
+                        )
+                    }
                 )
-                
-                await MainActor.run {
-                    self.trips = fetchedTrips
-                    self.isLoadingTrips = false
-                    if fetchedTrips.isEmpty {
-                        self.errorMessage = "Fant ingen ruter."
+                .padding(.horizontal)
+            }
+        }
+    }
+
+    private var searchCard: some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                if viewModel.isEditingStartLocation || viewModel.startCoordinate != nil {
+                    HStack {
+                        Text(L10n.TripPlanner.fromPrefix)
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .frame(width: 35, alignment: .leading)
+
+                        TextField(L10n.TripPlanner.myLocation, text: $viewModel.searchQueryFrom)
+                            .focused($searchFocus, equals: .from)
+                            .onChange(of: viewModel.searchQueryFrom) { _, newValue in
+                                guard searchFocus == .from else { return }
+                                viewModel.updateSearchQuery(newValue, near: locationManager.location)
+                            }
+                            .onSubmit {
+                                searchFocus = nil
+                                viewModel.submitQuery(
+                                    viewModel.searchQueryFrom,
+                                    for: .from,
+                                    userLocation: locationManager.location,
+                                    walkingSpeed: userSettings.walkingSpeed
+                                )
+                            }
+
+                        if !viewModel.searchQueryFrom.isEmpty || viewModel.startCoordinate != nil {
+                            Button {
+                                searchFocus = nil
+                                viewModel.clearFromLocation(
+                                    userLocation: locationManager.location,
+                                    walkingSpeed: userSettings.walkingSpeed
+                                )
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.leading, 16)
+                    .padding(.trailing, viewModel.canSwapLocations(userLocation: locationManager.location) ? 8 : 16)
+                    .padding(.vertical, 14)
+
+                    Divider()
+                        .padding(.leading, 51)
+                }
+
+                HStack {
+                    Image(systemName: searchFocus == .to ? "magnifyingglass.circle.fill" : "magnifyingglass")
+                        .font(.title3)
+                        .foregroundColor(searchFocus == .to ? .blue : .secondary)
+                        .frame(width: 35, alignment: .leading)
+
+                    TextField(L10n.TripPlanner.whereToPlaceholder, text: $viewModel.searchQueryTo)
+                        .focused($searchFocus, equals: .to)
+                        .font(.body)
+                        .onChange(of: viewModel.searchQueryTo) { _, newValue in
+                            guard searchFocus == .to else { return }
+                            viewModel.updateSearchQuery(newValue, near: locationManager.location)
+                        }
+                        .onSubmit {
+                            searchFocus = nil
+                            viewModel.submitQuery(
+                                viewModel.searchQueryTo,
+                                for: .to,
+                                userLocation: locationManager.location,
+                                walkingSpeed: userSettings.walkingSpeed
+                            )
+                        }
+
+                    if !viewModel.searchQueryTo.isEmpty || viewModel.destinationCoordinate != nil {
+                        Button {
+                            searchFocus = nil
+                            viewModel.clearToLocation()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                        }
                     }
                 }
-            } catch {
-                await MainActor.run {
-                    self.errorMessage = "Feil ved henting: \(error.localizedDescription)"
-                    self.isLoadingTrips = false
+                .padding(.leading, 16)
+                .padding(.trailing, viewModel.canSwapLocations(userLocation: locationManager.location) ? 8 : 16)
+                .padding(.vertical, 14)
+            }
+
+            if viewModel.canSwapLocations(userLocation: locationManager.location) {
+                Button {
+                    searchFocus = nil
+                    viewModel.swapLocations(
+                        userLocation: locationManager.location,
+                        walkingSpeed: userSettings.walkingSpeed
+                    )
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 34, height: 34)
+                        .background(Color.primary.opacity(0.12))
+                        .clipShape(Circle())
+                }
+                .accessibilityLabel(L10n.A11y.swapLocations)
+                .padding(.trailing, 12)
+            }
+        }
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: Color.black.opacity(0.1), radius: 10, x: 0, y: 5)
+        .padding(.horizontal)
+    }
+
+    private var locationDeniedBanner: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "location.slash.fill")
+                .font(.title3)
+                .foregroundColor(.orange)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.TripPlanner.locationDeniedTitle)
+                    .font(.subheadline.bold())
+                Text(L10n.TripPlanner.locationDeniedMessage)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            Spacer(minLength: 4)
+
+            Button(L10n.TripPlanner.openSettings) {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    openURL(url)
+                }
+            }
+            .font(.caption.bold())
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(12)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .shadow(color: Color.black.opacity(0.08), radius: 6, x: 0, y: 3)
+    }
+
+    private func favoritesRow(for focus: SearchFocus) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 12) {
+                ForEach(favoritesManager.favorites) { favorite in
+                    Button {
+                        searchFocus = nil
+                        viewModel.selectFavorite(
+                            favorite,
+                            for: focus,
+                            userLocation: locationManager.location,
+                            walkingSpeed: userSettings.walkingSpeed
+                        )
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: favorite.type.iconName)
+                            Text(favorite.name)
+                                .font(.subheadline)
+                                .bold()
+                        }
+                        .padding(.vertical, 8)
+                        .padding(.horizontal, 12)
+                        .background(Color.blue.opacity(0.15))
+                        .foregroundColor(.blue)
+                        .cornerRadius(16)
+                    }
+                }
+            }
+            .padding(.horizontal)
+            .padding(.top, 4)
+        }
+    }
+
+    // MARK: - Map Controls
+
+    private var mapControls: some View {
+        VStack(spacing: 16) {
+            Spacer()
+
+            HStack {
+                Spacer()
+                VStack(spacing: 10) {
+                    MapCompass(scope: mapScope)
+                    MapUserLocationButton(scope: mapScope)
+                }
+                .buttonBorderShape(.circle)
+                .padding(.trailing, 16)
+            }
+        }
+    }
+
+    // MARK: - Trip List Sheet
+
+    private var tripListSheet: some View {
+        VStack(spacing: 0) {
+            sheetHeader
+                .padding(.horizontal)
+                .padding(.top, 20)
+                .padding(.bottom, 12)
+
+            Divider()
+
+            if viewModel.isLoadingTrips {
+                Spacer()
+                ProgressView(L10n.TripPlanner.searching)
+                Spacer()
+            } else if viewModel.trips.isEmpty {
+                Spacer()
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.orange)
+
+                    if let error = viewModel.errorMessage {
+                        Text(error)
+                            .foregroundStyle(.primary)
+                            .font(.subheadline.weight(.medium))
+                            .multilineTextAlignment(.center)
+                    } else {
+                        Text(L10n.TripPlanner.noRoutes)
+                            .foregroundStyle(.secondary)
+                            .font(.subheadline)
+                    }
+
+                    Button {
+                        viewModel.searchTrips(
+                            userLocation: locationManager.location,
+                            walkingSpeed: userSettings.walkingSpeed
+                        )
+                    } label: {
+                        Label(L10n.Map.retry, systemImage: "arrow.clockwise")
+                            .font(.subheadline.bold())
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityLabel(L10n.A11y.retrySearch)
+                }
+                .padding(.horizontal)
+                Spacer()
+            } else {
+                ScrollView {
+                    VStack(spacing: 12) {
+                        if let error = viewModel.errorMessage {
+                            HStack(spacing: 8) {
+                                Text(error)
+                                    .foregroundColor(.red)
+                                    .font(.caption)
+                                Spacer()
+                                Button {
+                                    viewModel.searchTrips(
+                                        userLocation: locationManager.location,
+                                        walkingSpeed: userSettings.walkingSpeed
+                                    )
+                                } label: {
+                                    Label(L10n.Map.retry, systemImage: "arrow.clockwise")
+                                        .font(.caption.bold())
+                                }
+                            }
+                            .padding(10)
+                            .background(Color.red.opacity(0.08))
+                            .cornerRadius(10)
+                        }
+
+                        ForEach(viewModel.trips) { trip in
+                            Button {
+                                let generator = UISelectionFeedbackGenerator()
+                                generator.selectionChanged()
+                                viewModel.showTripListSheet = false
+                                viewModel.selectedTrip = trip
+                            } label: {
+                                TripRowView(trip: trip)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 12)
                 }
             }
         }
     }
-    
-    private func handleSearchChange(_ newValue: String) {
-        searchTask?.cancel()
-        if newValue.isEmpty {
-            searchResults = []
+
+    private var sheetHeader: some View {
+        HStack(spacing: 10) {
+            Text(viewModel.destinationCoordinate != nil ? viewModel.destinationName : L10n.TripPlanner.selectDeparture)
+                .font(.headline)
+                .lineLimit(1)
+
+            Spacer()
+
+            if viewModel.destinationCoordinate != nil {
+                Button {
+                    showSaveFavoriteSheet = true
+                } label: {
+                    Image(systemName: "star.fill")
+                        .font(.subheadline)
+                        .foregroundColor(.yellow)
+                        .frame(width: 34, height: 34)
+                        .background(Color(.secondarySystemBackground))
+                        .clipShape(Circle())
+                }
+                .accessibilityLabel(L10n.A11y.saveFavorite)
+            }
+
+            Button {
+                viewModel.searchTrips(
+                    userLocation: locationManager.location,
+                    walkingSpeed: userSettings.walkingSpeed
+                )
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.blue)
+                    .frame(width: 34, height: 34)
+                    .background(Color(.secondarySystemBackground))
+                    .clipShape(Circle())
+            }
+            .disabled(viewModel.isLoadingTrips)
+            .accessibilityLabel(L10n.TripPlanner.refresh)
+        }
+    }
+}
+
+// MARK: - Map Marker Model
+
+private struct MapMarkerPin: Identifiable {
+    let id: String
+    let title: String
+    let coordinate: CLLocationCoordinate2D
+    let tint: Color
+}
+
+// MARK: - Search Suggestions Subview
+
+private struct SearchSuggestionsView: View {
+    @ObservedObject var searchService: PlaceSearchService
+    let onSelect: (MKLocalSearchCompletion) -> Void
+
+    var body: some View {
+        let items = Array(searchService.suggestions.prefix(5))
+
+        if !items.isEmpty || searchService.errorMessage != nil {
+            VStack(alignment: .leading, spacing: 0) {
+                if let error = searchService.errorMessage, items.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(.orange)
+                        Text(error)
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 12)
+                    .padding(.horizontal, 16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                ForEach(items.indices, id: \.self) { index in
+                    let completion = items[index]
+                    Button {
+                        onSelect(completion)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(completion.title)
+                                .font(.body)
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                            if !completion.subtitle.isEmpty {
+                                Text(completion.subtitle)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 10)
+                        .padding(.horizontal, 16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+
+                    if index < items.count - 1 {
+                        Divider().padding(.horizontal, 16)
+                    }
+                }
+            }
+            .background(.ultraThinMaterial)
+            .cornerRadius(12)
+            .shadow(radius: 10)
+        }
+    }
+}
+
+// MARK: - Trip Row
+
+private struct TripRowView: View {
+    let trip: TransitTrip
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                if trip.isWalkOnly {
+                    HStack(spacing: 6) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "figure.walk")
+                            Text(L10n.TripPlanner.walkEntireWay)
+                        }
+                        .font(.subheadline.bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(TransitMode.foot.accentColor)
+                        .clipShape(Capsule())
+
+                        if let distance = trip.walkDistanceMeters {
+                            Text(L10n.formatDistance(meters: distance))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            if trip.transitLegs.isEmpty {
+                                legBadge(mode: trip.mode, label: trip.description)
+                            } else {
+                                ForEach(Array(trip.transitLegs.enumerated()), id: \.offset) { index, leg in
+                                    if index > 0 {
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2.bold())
+                                            .foregroundColor(.secondary)
+                                    }
+                                    legBadge(mode: leg.mode, label: leg.description)
+                                }
+                            }
+                        }
+                    }
+
+                    let transfers = max(0, trip.transitLegs.count - 1)
+                    Text(transfers == 0 ? L10n.TripPlanner.direct : L10n.TripPlanner.transfers(transfers))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.15))
+                        .cornerRadius(4)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(L10n.TripPlanner.durationMinutes(trip.durationMinutes))
+                    .font(.subheadline.bold())
+                    .foregroundColor(.primary)
+
+                Text(formatTripWindow(start: trip.expectedStartTime, end: trip.expectedEndTime))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.caption.bold())
+                .foregroundColor(.gray)
+        }
+        .padding()
+        .background(Color(.secondarySystemBackground))
+        .cornerRadius(12)
+    }
+
+    private func legBadge(mode: TransitMode, label: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: mode.iconName)
+                .font(.caption.bold())
+            Text(label)
+                .font(.caption.bold())
+                .lineLimit(1)
+        }
+        .foregroundColor(.white)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(mode.accentColor)
+        .clipShape(Capsule())
+    }
+
+    private func formatTime(_ date: Date) -> String {
+        date.formatted(date: .omitted, time: .shortened)
+    }
+
+    private func formatTripWindow(start: Date, end: Date) -> String {
+        let range = "\(formatTime(start)) → \(formatTime(end))"
+        let calendar = Calendar.current
+        if calendar.isDateInToday(start) {
+            return range
+        } else if calendar.isDateInTomorrow(start) {
+            return "\(L10n.TripPlanner.tomorrowPrefix) \(range)"
         } else {
-            searchTask = Task {
-                try? await Task.sleep(nanoseconds: 300_000_000)
-                guard !Task.isCancelled else { return }
-                await MainActor.run { performSearch(query: newValue) }
-            }
-        }
-    }
-    
-    private func performSearch(query: String) {
-        guard !query.isEmpty else { return }
-        
-        let request = MKLocalSearch.Request()
-        request.naturalLanguageQuery = query
-        
-        if let currentLoc = locationManager.location {
-            request.region = MKCoordinateRegion(center: currentLoc.coordinate, latitudinalMeters: 50000, longitudinalMeters: 50000)
-        }
-        
-        let search = MKLocalSearch(request: request)
-        search.start { response, error in
-            guard let response = response else {
-                self.errorMessage = "Klarte ikke å søke opp stedet."
-                return
-            }
-            var filtered = response.mapItems.filter { item in
-                let countryCode = item.placemark.countryCode
-                let country = item.placemark.country
-                return countryCode == "NO" || country == "Norway" || country == "Norge" || countryCode == nil
-            }
-            
-            if let userLoc = self.locationManager.location {
-                filtered.sort { item1, item2 in
-                    let loc1 = item1.placemark.location
-                    let loc2 = item2.placemark.location
-                    let dist1 = loc1?.distance(from: userLoc) ?? Double.greatestFiniteMagnitude
-                    let dist2 = loc2?.distance(from: userLoc) ?? Double.greatestFiniteMagnitude
-                    return dist1 < dist2
-                }
-            }
-            
-            self.searchResults = filtered
-        }
-    }
-    
-    private func executeImmediateSearch(query: String, for focus: SearchFocus) {
-        guard !query.isEmpty else { return }
-        
-        let request = MKLocalSearch.Request()
-        request.naturalLanguageQuery = query
-        
-        if let currentLoc = locationManager.location {
-            request.region = MKCoordinateRegion(center: currentLoc.coordinate, latitudinalMeters: 50000, longitudinalMeters: 50000)
-        }
-        
-        let search = MKLocalSearch(request: request)
-        search.start { response, _ in
-            guard let response = response else { return }
-            
-            var filtered = response.mapItems.filter { item in
-                let countryCode = item.placemark.countryCode
-                let country = item.placemark.country
-                return countryCode == "NO" || country == "Norway" || country == "Norge" || countryCode == nil
-            }
-            
-            if let userLoc = self.locationManager.location {
-                filtered.sort { a, b in
-                    let loc1 = a.placemark.location
-                    let loc2 = b.placemark.location
-                    let dist1 = loc1?.distance(from: userLoc) ?? Double.greatestFiniteMagnitude
-                    let dist2 = loc2?.distance(from: userLoc) ?? Double.greatestFiniteMagnitude
-                    return dist1 < dist2
-                }
-            }
-            
-            if let first = filtered.first {
-                DispatchQueue.main.async {
-                    self.selectSearchResult(first, for: focus)
-                }
-            }
-        }
-    }
-    
-    private func selectSearchResult(_ item: MKMapItem, for focus: SearchFocus) {
-        let coordinate = item.placemark.coordinate
-        let name = item.name ?? "Valgt sted"
-        withAnimation {
-            if focus == .from {
-                self.startCoordinate = coordinate
-                self.startName = name
-                self.searchQueryFrom = name
-            } else {
-                self.destinationCoordinate = coordinate
-                self.destinationName = name
-                self.searchQueryTo = name
-                self.showTripListSheet = true
-            }
-            self.position = .region(MKCoordinateRegion(center: coordinate, latitudinalMeters: 1000, longitudinalMeters: 1000))
-            self.searchResults = []
-            self.trips = []
-            self.errorMessage = nil
-            self.searchFocus = nil
-        }
-    }
-    
-    private func selectFavorite(_ favorite: FavoriteLocation, for focus: SearchFocus) {
-        let coordinate = favorite.coordinate
-        withAnimation {
-            if focus == .from {
-                self.startCoordinate = coordinate
-                self.startName = favorite.name
-                self.searchQueryFrom = favorite.name
-            } else {
-                self.destinationCoordinate = coordinate
-                self.destinationName = favorite.name
-                self.searchQueryTo = favorite.name
-                self.showTripListSheet = true
-            }
-            self.position = .region(MKCoordinateRegion(center: coordinate, latitudinalMeters: 1000, longitudinalMeters: 1000))
-            self.searchResults = []
-            self.trips = []
-            self.errorMessage = nil
-            self.searchFocus = nil
+            let day = start.formatted(.dateTime.weekday(.abbreviated))
+            return "\(day) \(range)"
         }
     }
 }
