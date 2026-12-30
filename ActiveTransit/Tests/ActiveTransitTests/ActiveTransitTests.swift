@@ -1197,6 +1197,373 @@ final class ActiveTransitTests: XCTestCase {
         XCTAssertEqual(transitStep.alightingStop.id, "Q3")
     }
     
+    // MARK: - Next-leg Skip, Departure Deadline, PolylineDecoder
+    
+    func testPolylineDecoderDecodesEnturSampleAndSlices() {
+        // Real Entur polyline returned for Tram 12 in Oslo
+        let coords = PolylineDecoder.decode("etvlJ_lt`A??T?@?JAL?")
+        XCTAssertGreaterThanOrEqual(coords.count, 2)
+        // Oslo latitude ~59.92, longitude ~10.76
+        XCTAssertEqual(coords[0].latitude, 59.92, accuracy: 0.05)
+        XCTAssertEqual(coords[0].longitude, 10.76, accuracy: 0.05)
+        
+        // Invalid/empty strings never crash
+        XCTAssertTrue(PolylineDecoder.decode("").isEmpty)
+        XCTAssertTrue(PolylineDecoder.decode("!!!").isEmpty)
+        
+        // Slice anchors endpoints cleanly
+        let line = [
+            PlannedCoordinate(latitude: 59.910, longitude: 10.750),
+            PlannedCoordinate(latitude: 59.912, longitude: 10.752),
+            PlannedCoordinate(latitude: 59.915, longitude: 10.755),
+            PlannedCoordinate(latitude: 59.920, longitude: 10.760)
+        ]
+        let start = PlannedCoordinate(latitude: 59.9121, longitude: 10.7521)
+        let end = PlannedCoordinate(latitude: 59.9199, longitude: 10.7599)
+        let sliced = PolylineDecoder.slice(line, from: start, to: end)
+        XCTAssertEqual(sliced?.count, 3)
+        XCTAssertEqual(sliced?.first, start)
+        XCTAssertEqual(sliced?.last, end)
+    }
+    
+    func testRouterUsesDepartureTimeAtHubStop() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let currentPos = CLLocation(latitude: 59.9100, longitude: 10.7500)
+        // Stop 2 is ~450m away (~630m detour = ~450s walk).
+        // Arrives at +400s (too tight vs arrival), departs at +520s (comfortable with 20s margin!).
+        let stop1 = TransitStop(id: "S1", name: "Near", latitude: 59.9102, longitude: 10.7500, expectedArrivalTime: now.addingTimeInterval(200))
+        let stop2 = TransitStop(
+            id: "S2",
+            name: "Hub",
+            latitude: 59.9140,
+            longitude: 10.7500,
+            expectedArrivalTime: now.addingTimeInterval(400),
+            expectedDepartureTime: now.addingTimeInterval(520)
+        )
+        
+        let optimal = try await ActiveRouter().calculateOptimalStop(
+            currentPosition: currentPos,
+            startTime: now,
+            stops: [stop1, stop2],
+            walkingSpeed: 1.4,
+            safetyMargin: 20
+        )
+        XCTAssertEqual(optimal.id, "S2")
+    }
+    
+    func testPlannerSkipsShortFirstLegToWalkDirectlyToNextLegDeparture() async {
+        // Real Grünerløkka -> Majorstuen scenario:
+        // Tram 12 leaves Olaf Ryes plass at 14:09 and arrives Storgata at 14:14 (can't beat tram to Storgata).
+        // Metro 1 departs Jernbanetorget at 14:22 (18 min from now -> ~1.1 km walk takes ~13 min, EASILY catches Metro 1!).
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let tramStops = [
+            TransitStop(id: "T1", name: "Olaf Ryes plass", latitude: 59.9225, longitude: 10.7590, expectedArrivalTime: now.addingTimeInterval(300)),
+            TransitStop(id: "T2", name: "Storgata", latitude: 59.9135, longitude: 10.7520, expectedArrivalTime: now.addingTimeInterval(600))
+        ]
+        let metroStops = [
+            TransitStop(id: "M1", name: "Jernbanetorget", latitude: 59.9115, longitude: 10.7505, expectedArrivalTime: now.addingTimeInterval(1080)),
+            TransitStop(id: "M2", name: "Majorstuen", latitude: 59.9290, longitude: 10.7150, expectedArrivalTime: now.addingTimeInterval(1440))
+        ]
+        let leg1 = TransitLeg(
+            serviceJourneyId: "TRAM12",
+            startName: "Olaf Ryes plass",
+            destinationName: "Storgata",
+            mode: .tram,
+            description: "12",
+            expectedStartTime: tramStops[0].expectedArrivalTime,
+            expectedEndTime: tramStops[1].expectedArrivalTime,
+            startQuayId: "T1",
+            destinationQuayId: "T2"
+        )
+        let leg2 = TransitLeg(
+            serviceJourneyId: "METRO1",
+            startName: "Jernbanetorget",
+            destinationName: "Majorstuen",
+            mode: .metro,
+            description: "1",
+            expectedStartTime: metroStops[0].expectedArrivalTime,
+            expectedEndTime: metroStops[1].expectedArrivalTime,
+            startQuayId: "M1",
+            destinationQuayId: "M2"
+        )
+        let trip = TransitTrip(
+            expectedStartTime: now.addingTimeInterval(250),
+            expectedEndTime: metroStops[1].expectedArrivalTime,
+            mainServiceJourneyId: "TRAM12",
+            description: "12",
+            mode: .tram,
+            destinationName: "Majorstuen",
+            transitLegs: [leg1, leg2],
+            walkDurationSeconds: 500,
+            waitingSeconds: 300
+        )
+        
+        // Use exact walking distance 1100 m from Grünerløkka to Jernbanetorget (~785s = 13 min)
+        let journey = await ActiveJourneyPlanner().plan(
+            trip: trip,
+            stopsByLeg: [tramStops, metroStops],
+            startCoordinate: CLLocationCoordinate2D(latitude: 59.9225, longitude: 10.7590),
+            startName: "Grünerløkka",
+            destinationCoordinate: CLLocationCoordinate2D(latitude: 59.9290, longitude: 10.7150),
+            destinationName: "Majorstuen",
+            startTime: now,
+            walkingSpeed: 1.4,
+            safetyMargin: 20,
+            preciseWalkDistanceProvider: { start, end in
+                let d = CLLocation(latitude: start.latitude, longitude: start.longitude)
+                    .distance(from: CLLocation(latitude: end.latitude, longitude: end.longitude))
+                return d * 1.1
+            }
+        )
+        
+        let transitSteps = journey.steps.compactMap { step -> PlannedTransitStep? in
+            if case .transit(let t) = step { return t }
+            return nil
+        }
+        XCTAssertEqual(transitSteps.count, 1, "Should skip Tram 12 and take only Metro 1")
+        XCTAssertEqual(transitSteps[0].serviceJourneyId, "METRO1")
+        XCTAssertEqual(transitSteps[0].boardingStop.id, "M1")
+        XCTAssertEqual(journey.comparison?.skippedLegDescriptions, ["Trikk 12"])
+        XCTAssertTrue(journey.comparison?.hasImprovement ?? false)
+    }
+    
+    func testDirectTripComparisonReportsBaselineWaitAndSavedWait() async {
+        // Direct bus departs in 12 minutes from S1 (0m away).
+        // User walks to S3 (~334m straight -> ~468m detour -> ~334s = 5.6 min walk), bus arrives at S3 in 14 min (+840s).
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let stops = [
+            TransitStop(id: "S1", name: "Start", latitude: 59.9100, longitude: 10.7500, expectedArrivalTime: now.addingTimeInterval(720)),
+            TransitStop(id: "S2", name: "Mid", latitude: 59.9115, longitude: 10.7500, expectedArrivalTime: now.addingTimeInterval(780)),
+            TransitStop(id: "S3", name: "Ahead", latitude: 59.9130, longitude: 10.7500, expectedArrivalTime: now.addingTimeInterval(840)),
+            TransitStop(id: "S4", name: "End", latitude: 59.9200, longitude: 10.7500, expectedArrivalTime: now.addingTimeInterval(1200))
+        ]
+        let leg = TransitLeg(
+            serviceJourneyId: "BUS37",
+            startName: "Start",
+            destinationName: "End",
+            mode: .bus,
+            description: "37",
+            expectedStartTime: stops[0].expectedArrivalTime,
+            expectedEndTime: stops[3].expectedArrivalTime,
+            startQuayId: "S1",
+            destinationQuayId: "S4"
+        )
+        let trip = TransitTrip(
+            expectedStartTime: stops[0].expectedArrivalTime,
+            expectedEndTime: stops[3].expectedArrivalTime,
+            mainServiceJourneyId: "BUS37",
+            description: "37",
+            mode: .bus,
+            destinationName: "End",
+            transitLegs: [leg],
+            walkDurationSeconds: 60,
+            waitingSeconds: 0
+        )
+        
+        let journey = await ActiveJourneyPlanner().plan(
+            trip: trip,
+            stopsByLeg: [stops],
+            startCoordinate: CLLocationCoordinate2D(latitude: 59.9100, longitude: 10.7500),
+            startName: "Start",
+            destinationCoordinate: nil,
+            destinationName: "End",
+            startTime: now,
+            walkingSpeed: 1.4,
+            safetyMargin: 20
+        )
+        
+        guard let comp = journey.comparison else {
+            return XCTFail("Expected comparison")
+        }
+        XCTAssertEqual(comp.baselineWaitMinutes, 12, "Direct trip waiting 12 min before departure must NOT report 0 min wait")
+        XCTAssertGreaterThan(comp.savedWaitMinutes, 0)
+        XCTAssertGreaterThan(comp.activeWalkMinutes, comp.baselineWalkMinutes)
+        XCTAssertEqual(comp.skippedStopsCount, 2)
+    }
+    
+    func testTruncatedTripComparisonCountsTruncatedWalkAndArrivalSavings() async {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let leg1Stops = [
+            TransitStop(id: "A1", name: "Origin", latitude: 59.9000, longitude: 10.7500, expectedArrivalTime: now.addingTimeInterval(120)),
+            TransitStop(id: "A2", name: "Hub", latitude: 59.9100, longitude: 10.7500, expectedArrivalTime: now.addingTimeInterval(420))
+        ]
+        let leg2Stops = [
+            TransitStop(id: "B1", name: "Hub", latitude: 59.9100, longitude: 10.7500, expectedArrivalTime: now.addingTimeInterval(720)),
+            TransitStop(id: "B2", name: "Final", latitude: 59.9125, longitude: 10.7500, expectedArrivalTime: now.addingTimeInterval(1200))
+        ]
+        let leg1 = TransitLeg(serviceJourneyId: "L1", startName: "Origin", destinationName: "Hub", mode: .metro, description: "1", expectedStartTime: leg1Stops[0].expectedArrivalTime, expectedEndTime: leg1Stops[1].expectedArrivalTime, startQuayId: "A1", destinationQuayId: "A2")
+        let leg2 = TransitLeg(serviceJourneyId: "L2", startName: "Hub", destinationName: "Final", mode: .bus, description: "30", expectedStartTime: leg2Stops[0].expectedArrivalTime, expectedEndTime: leg2Stops[1].expectedArrivalTime, startQuayId: "B1", destinationQuayId: "B2")
+        let trip = TransitTrip(
+            expectedStartTime: now.addingTimeInterval(120),
+            expectedEndTime: now.addingTimeInterval(1200),
+            mainServiceJourneyId: "L1",
+            description: "1",
+            mode: .metro,
+            destinationName: "Final",
+            transitLegs: [leg1, leg2],
+            walkDurationSeconds: 60,
+            waitingSeconds: 300
+        )
+        
+        let journey = await ActiveJourneyPlanner().plan(
+            trip: trip,
+            stopsByLeg: [leg1Stops, leg2Stops],
+            startCoordinate: CLLocationCoordinate2D(latitude: 59.9000, longitude: 10.7500),
+            startName: "Origin",
+            destinationCoordinate: CLLocationCoordinate2D(latitude: 59.9125, longitude: 10.7500),
+            destinationName: "Goal",
+            startTime: now,
+            walkingSpeed: 1.4,
+            safetyMargin: 20
+        )
+        
+        guard let comp = journey.comparison else {
+            return XCTFail("Expected comparison")
+        }
+        XCTAssertGreaterThan(comp.activeWalkMinutes, 0, "Truncated walk must be included in activeWalkMinutes")
+        XCTAssertGreaterThan(comp.savedArrivalMinutes, 0, "Should record earlier arrival when walking beats leg 2")
+    }
+    
+    func testPlannerSkipsLegZeroToBoardLaterStopOnLegOne() async {
+        // Bislett -> Majorstuen (leg 0: Bus 21), then Metro 5 from Majorstuen -> Nationaltheatret -> Stortinget.
+        // User cannot reach Majorstuen (M1) before departure, OR beats leg 0's end time,
+        // BUT can walk straight to Nationaltheatret (M2) and catch the exact same Metro 5!
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let busStops = [
+            TransitStop(id: "B1", name: "Bislett", latitude: 59.9240, longitude: 10.7330, expectedArrivalTime: now.addingTimeInterval(240)),
+            TransitStop(id: "B2", name: "Majorstuen", latitude: 59.9290, longitude: 10.7150, expectedArrivalTime: now.addingTimeInterval(480))
+        ]
+        let metroStops = [
+            TransitStop(id: "M1", name: "Majorstuen", latitude: 59.9290, longitude: 10.7150, expectedArrivalTime: now.addingTimeInterval(500)),
+            TransitStop(id: "M2", name: "Nationaltheatret", latitude: 59.9150, longitude: 10.7350, expectedArrivalTime: now.addingTimeInterval(900)),
+            TransitStop(id: "M3", name: "Stortinget", latitude: 59.9130, longitude: 10.7420, expectedArrivalTime: now.addingTimeInterval(1100))
+        ]
+        let leg0 = TransitLeg(
+            serviceJourneyId: "BUS21",
+            startName: "Bislett",
+            destinationName: "Majorstuen",
+            mode: .bus,
+            description: "21",
+            expectedStartTime: busStops[0].expectedArrivalTime,
+            expectedEndTime: busStops[1].expectedArrivalTime,
+            startQuayId: "B1",
+            destinationQuayId: "B2"
+        )
+        let leg1 = TransitLeg(
+            serviceJourneyId: "METRO5",
+            startName: "Majorstuen",
+            destinationName: "Stortinget",
+            mode: .metro,
+            description: "5",
+            expectedStartTime: metroStops[0].expectedArrivalTime,
+            expectedEndTime: metroStops[2].expectedArrivalTime,
+            startQuayId: "M1",
+            destinationQuayId: "M3"
+        )
+        let trip = TransitTrip(
+            expectedStartTime: busStops[0].expectedArrivalTime,
+            expectedEndTime: metroStops[2].expectedArrivalTime,
+            mainServiceJourneyId: "BUS21",
+            description: "21",
+            mode: .bus,
+            destinationName: "Stortinget",
+            transitLegs: [leg0, leg1],
+            walkDurationSeconds: 120,
+            waitingSeconds: 120
+        )
+        
+        let journey = await ActiveJourneyPlanner().plan(
+            trip: trip,
+            stopsByLeg: [busStops, metroStops],
+            startCoordinate: CLLocationCoordinate2D(latitude: 59.9240, longitude: 10.7330),
+            startName: "Bislett",
+            destinationCoordinate: CLLocationCoordinate2D(latitude: 59.9130, longitude: 10.7420),
+            destinationName: "Stortinget",
+            startTime: now,
+            walkingSpeed: 1.4,
+            safetyMargin: 20,
+            preciseWalkDistanceProvider: { start, end in
+                // Make Majorstuen unreachable (2000m), but Nationaltheatret easily reachable (1000m).
+                if abs(end.latitude - 59.9290) < 0.001 && abs(end.longitude - 10.7150) < 0.001 {
+                    return 2000
+                }
+                if abs(end.latitude - 59.9150) < 0.001 && abs(end.longitude - 10.7350) < 0.001 {
+                    return 1000
+                }
+                let d = CLLocation(latitude: start.latitude, longitude: start.longitude)
+                    .distance(from: CLLocation(latitude: end.latitude, longitude: end.longitude))
+                return d * 1.2
+            }
+        )
+        
+        let transitSteps = journey.steps.compactMap { step -> PlannedTransitStep? in
+            if case .transit(let t) = step { return t }
+            return nil
+        }
+        XCTAssertEqual(transitSteps.count, 1)
+        XCTAssertEqual(transitSteps[0].serviceJourneyId, "METRO5")
+        XCTAssertEqual(transitSteps[0].boardingStop.id, "M2", "Should skip Bus 21 and board Metro 5 at Nationaltheatret")
+        XCTAssertEqual(journey.comparison?.skippedLegDescriptions, ["Buss 21"])
+    }
+    
+    func testPolylineSliceFromBoardingPreservesLoopRouteWhenOriginalBoarding() {
+        let start = PlannedCoordinate(latitude: 59.9200, longitude: 10.7500)
+        let loop = [
+            start,
+            PlannedCoordinate(latitude: 59.9250, longitude: 10.7600),
+            PlannedCoordinate(latitude: 59.9300, longitude: 10.7500),
+            PlannedCoordinate(latitude: 59.9250, longitude: 10.7400),
+            PlannedCoordinate(latitude: 59.9201, longitude: 10.7501)
+        ]
+        let end = loop[loop.count - 1]
+        
+        let full = PolylineDecoder.sliceFromBoarding(
+            loop,
+            boarding: start,
+            alighting: end,
+            isOriginalBoarding: true
+        )
+        XCTAssertEqual(full?.count, 5, "Original boarding must preserve full loop geometry")
+        
+        let mid = PlannedCoordinate(latitude: 59.9301, longitude: 10.7501)
+        let trimmed = PolylineDecoder.sliceFromBoarding(
+            loop,
+            boarding: mid,
+            alighting: end,
+            isOriginalBoarding: false
+        )
+        XCTAssertEqual(trimmed?.count, 3)
+        XCTAssertEqual(trimmed?.first, mid)
+        XCTAssertEqual(trimmed?.last, end)
+    }
+    
+    func testPlannerMarksAlreadyDepartedStopAsAlreadyDeparted() async {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let stops = [
+            TransitStop(id: "S1", name: "OldStart", latitude: 59.9100, longitude: 10.7500, expectedArrivalTime: now.addingTimeInterval(-120)),
+            TransitStop(id: "S2", name: "OldEnd", latitude: 59.9200, longitude: 10.7500, expectedArrivalTime: now.addingTimeInterval(300))
+        ]
+        let leg = TransitLeg(serviceJourneyId: "PAST1", startName: "OldStart", destinationName: "OldEnd", mode: .bus, description: "31", expectedStartTime: stops[0].expectedArrivalTime, expectedEndTime: stops[1].expectedArrivalTime, startQuayId: "S1", destinationQuayId: "S2")
+        let trip = TransitTrip(expectedStartTime: stops[0].expectedArrivalTime, expectedEndTime: stops[1].expectedArrivalTime, mainServiceJourneyId: "PAST1", description: "31", mode: .bus, destinationName: "OldEnd", transitLegs: [leg])
+        
+        let journey = await ActiveJourneyPlanner().plan(
+            trip: trip,
+            stopsByLeg: [stops],
+            startCoordinate: CLLocationCoordinate2D(latitude: 59.9100, longitude: 10.7500),
+            startName: "Start",
+            destinationCoordinate: nil,
+            destinationName: "End",
+            startTime: now,
+            walkingSpeed: 1.4,
+            safetyMargin: 20
+        )
+        
+        guard case .transit(let transitStep) = journey.steps.first(where: { if case .transit = $0 { return true }; return false }) else {
+            return XCTFail("Expected transit step")
+        }
+        XCTAssertTrue(transitStep.isAlreadyDeparted)
+    }
+    
     func testPlannerLoopRouteDisambiguatesDuplicateQuayByCallKey() async {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         // Same quay id "LOOP-Q" visited twice: at +200s and +700s.

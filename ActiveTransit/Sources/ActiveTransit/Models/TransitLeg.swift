@@ -23,6 +23,28 @@ public struct TransitLeg: Equatable, Hashable, Sendable, Identifiable {
     public let expectedStartTime: Date?
     /// Expected end time of the leg
     public let expectedEndTime: Date?
+    /// Google-encoded polyline from Entur's `pointsOnLink.points`, if available.
+    public let encodedPolyline: String?
+    
+    /// Human-readable line label including mode (e.g. "Trikk 12", "Buss 21", "T-bane 5").
+    public var displayNameWithMode: String {
+        let prefix: String
+        switch mode {
+        case .bus: prefix = "Buss"
+        case .tram: prefix = "Trikk"
+        case .metro: prefix = "T-bane"
+        case .rail: prefix = "Tog"
+        case .water: prefix = "Ferge"
+        case .foot: return "Gange"
+        case .unknown: return description
+        }
+        let trimmed = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return prefix }
+        if trimmed.lowercased().hasPrefix(prefix.lowercased()) {
+            return trimmed
+        }
+        return "\(prefix) \(trimmed)"
+    }
     
     public init(
         serviceJourneyId: String,
@@ -33,7 +55,8 @@ public struct TransitLeg: Equatable, Hashable, Sendable, Identifiable {
         expectedStartTime: Date? = nil,
         expectedEndTime: Date? = nil,
         startQuayId: String? = nil,
-        destinationQuayId: String? = nil
+        destinationQuayId: String? = nil,
+        encodedPolyline: String? = nil
     ) {
         self.serviceJourneyId = serviceJourneyId
         self.startName = startName
@@ -44,5 +67,6 @@ public struct TransitLeg: Equatable, Hashable, Sendable, Identifiable {
         self.expectedEndTime = expectedEndTime
         self.startQuayId = startQuayId
         self.destinationQuayId = destinationQuayId
+        self.encodedPolyline = encodedPolyline
     }
 }

@@ -19,9 +19,12 @@ enum L10n {
         static let walkingSpeedQuestion = String(localized: "Hvor raskt går du?")
         static let walkingSpeedExplanation = String(localized: "Dette brukes til å beregne hvor langt du rekker å gå før bussen kommer.")
         static let getStarted = String(localized: "Kom i gang")
-        static let speedSlow = String(localized: "Rolig (1.0 m/s)")
-        static let speedNormal = String(localized: "Normal (1.4 m/s)")
-        static let speedFast = String(localized: "Rask (1.8 m/s)")
+        static let speedSlow = String(localized: "Rolig")
+        static let speedNormal = String(localized: "Normal")
+        static let speedFast = String(localized: "Rask")
+        static let speedSlowDetail = String(localized: "3,6 km/t · 1,0 m/s")
+        static let speedNormalDetail = String(localized: "5,0 km/t · 1,4 m/s")
+        static let speedFastDetail = String(localized: "6,5 km/t · 1,8 m/s")
     }
 
     // MARK: - Trip Planner
@@ -62,8 +65,27 @@ enum L10n {
         static func durationMinutes(_ minutes: Int) -> String {
             String(localized: "\(minutes) min")
         }
+        static func walkAndWaitMeta(walkMinutes: Int?, waitMinutes: Int?) -> String? {
+            var parts: [String] = []
+            if let walkMinutes, walkMinutes > 0 {
+                parts.append(String(localized: "\(walkMinutes) min gange"))
+            }
+            if let waitMinutes, waitMinutes > 0 {
+                parts.append(String(localized: "\(waitMinutes) min venting"))
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }
         static let swapLocations = String(localized: "Bytt start og mål")
         static let refresh = String(localized: "Oppdater")
+        static let cancelSearch = String(localized: "Avbryt")
+        static let backToRoutes = String(localized: "Ruter")
+        static let previewingRoute = String(localized: "Forhåndsvisning")
+        static func departsIn(_ minutes: Int) -> String {
+            minutes <= 0 ? String(localized: "Gå nå") : String(localized: "Om \(minutes) min")
+        }
+        static func arrivesAt(_ time: String) -> String {
+            String(localized: "Fremme \(time)")
+        }
     }
 
     // MARK: - Map & Itinerary
@@ -111,6 +133,34 @@ enum L10n {
             return String(localized: "\(stopsText)")
         }
         static let tightMarginWarning = String(localized: "Rekker ikke marginen — gå direkte til stoppet.")
+        static let alreadyDepartedWarning = String(localized: "Denne avgangen har allerede kjørt — trykk oppdater eller velg en ny avgang.")
+        static let departedBadge = String(localized: "Avgått")
+        static func actionWalkTo(minutes: Int, stopName: String) -> String {
+            String(localized: "Gå \(minutes) min til \(stopName)")
+        }
+        static func actionWalkEntire(minutes: Int) -> String {
+            String(localized: "Gå hele veien (\(minutes) min)")
+        }
+        static func actionSkipAndWalk(legs: [String], stopName: String) -> String {
+            String(localized: "Hopp over \(legs.joined(separator: ", ")) · Gå til \(stopName)")
+        }
+        static func earlierArrivalBadge(_ minutes: Int) -> String {
+            String(localized: "\(minutes) min tidligere fremme")
+        }
+        static let comparisonTitleActive = String(localized: "Aktiv Overgang anbefalt")
+        static let comparisonTitleOptimal = String(localized: "Allerede optimal rute")
+        static func skippedLegsLabel(_ legs: [String]) -> String {
+            String(localized: "Hopp over linje \(legs.joined(separator: ", "))")
+        }
+        static func comparisonStats(baselineWalk: Int, baselineWait: Int, activeWalk: Int, activeWait: Int) -> String {
+            String(localized: "Vanlig: \(baselineWalk) min gange · \(baselineWait) min venting\nAktiv: \(activeWalk) min gange · \(activeWait) min venting")
+        }
+        static func departsInMinutes(_ minutes: Int) -> String {
+            if minutes <= 0 {
+                return String(localized: "Går nå")
+            }
+            return String(localized: "Avgang om \(minutes) min")
+        }
         static let fitWalk = String(localized: "Vis gåtur")
         static let fitRoute = String(localized: "Vis hele")
         static let refreshRoute = String(localized: "Oppdater rute")
@@ -126,9 +176,10 @@ enum L10n {
         static let favorites = String(localized: "Favoritter")
         static let noSavedFavorites = String(localized: "Ingen lagrede favoritter.")
         static let done = String(localized: "Ferdig")
-        static let speedSlowOption = String(localized: "Rolig (1.0 m/s)")
-        static let speedNormalOption = String(localized: "Normal (1.4 m/s)")
-        static let speedFastOption = String(localized: "Rask (1.8 m/s)")
+        static let speedSlowOption = String(localized: "Rolig (3,6 km/t)")
+        static let speedNormalOption = String(localized: "Normal (5,0 km/t)")
+        static let speedFastOption = String(localized: "Rask (6,5 km/t)")
+        static let safetyMarginFooter = String(localized: "Ekstra buffer før avgang så du slipper å løpe til bussen.")
         static let margin0 = String(localized: "0 sek (Ingen margin)")
         static let margin20 = String(localized: "20 sekunder (Aktiv)")
         static let margin45 = String(localized: "45 sekunder")
@@ -177,6 +228,16 @@ enum L10n {
         static let retryRoute = String(localized: "Prøv å laste ruten på nytt")
         static let loadingItinerary = String(localized: "Laster reiseplan")
         static let saveFavorite = String(localized: "Lagre som favoritt")
+        static func walkAndWaitMeta(walkMinutes: Int?, waitMinutes: Int?) -> String? {
+            var parts: [String] = []
+            if let walkMinutes, walkMinutes > 0 {
+                parts.append(String(localized: "\(walkMinutes) min gange"))
+            }
+            if let waitMinutes, waitMinutes > 0 {
+                parts.append(String(localized: "\(waitMinutes) min venting"))
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }
         static let swapLocations = String(localized: "Bytt start og mål")
         static let refreshRoute = String(localized: "Oppdater rute")
         static let toggleCameraFit = String(localized: "Bytt kartutsnitt")

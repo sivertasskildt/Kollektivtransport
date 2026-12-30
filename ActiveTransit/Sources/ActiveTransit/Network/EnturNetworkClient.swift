@@ -208,6 +208,9 @@ public final class EnturNetworkClient: EnturClientProtocol, Sendable {
                 distance
                 expectedStartTime
                 expectedEndTime
+                pointsOnLink {
+                  points
+                }
                 fromPlace {
                   name
                   quay { id }
@@ -249,6 +252,20 @@ public final class EnturNetworkClient: EnturClientProtocol, Sendable {
         var bestWalkTrip: TransitTrip?
         
         for pattern in patterns {
+            // Compute walk & wait totals from all legs including foot legs
+            let totalWalkSeconds: TimeInterval = pattern.legs.reduce(0) { sum, leg in
+                guard leg.mode == .foot,
+                      let start = leg.expectedStartTime,
+                      let end = leg.expectedEndTime else { return sum }
+                return sum + max(0, end.timeIntervalSince(start))
+            }
+            var totalWaitSeconds: TimeInterval = 0
+            for pair in zip(pattern.legs, pattern.legs.dropFirst()) {
+                if let prevEnd = pair.0.expectedEndTime, let nextStart = pair.1.expectedStartTime {
+                    totalWaitSeconds += max(0, nextStart.timeIntervalSince(prevEnd))
+                }
+            }
+            
             // Extract all transit legs
             let transitLegs = pattern.legs.compactMap { leg -> TransitLeg? in
                 guard leg.mode != .foot, let sj = leg.serviceJourney else { return nil }
@@ -262,7 +279,8 @@ public final class EnturNetworkClient: EnturClientProtocol, Sendable {
                     expectedStartTime: leg.expectedStartTime,
                     expectedEndTime: leg.expectedEndTime,
                     startQuayId: leg.fromPlace?.quay?.id,
-                    destinationQuayId: leg.toPlace?.quay?.id
+                    destinationQuayId: leg.toPlace?.quay?.id,
+                    encodedPolyline: leg.pointsOnLink?.points
                 )
             }
             
@@ -276,7 +294,9 @@ public final class EnturNetworkClient: EnturClientProtocol, Sendable {
                     mode: .foot,
                     destinationName: pattern.legs.last?.toPlace?.name,
                     transitLegs: [],
-                    walkDistanceMeters: pattern.walkDistance
+                    walkDistanceMeters: pattern.walkDistance,
+                    walkDurationSeconds: max(totalWalkSeconds, pattern.expectedEndTime.timeIntervalSince(pattern.expectedStartTime)),
+                    waitingSeconds: 0
                 )
                 if let currentBest = bestWalkTrip {
                     if walkTrip.expectedEndTime < currentBest.expectedEndTime {
@@ -299,7 +319,9 @@ public final class EnturNetworkClient: EnturClientProtocol, Sendable {
                 mode: firstLeg.mode,
                 destinationName: finalDestName,
                 transitLegs: transitLegs,
-                walkDistanceMeters: pattern.walkDistance
+                walkDistanceMeters: pattern.walkDistance,
+                walkDurationSeconds: totalWalkSeconds > 0 ? totalWalkSeconds : nil,
+                waitingSeconds: totalWaitSeconds
             )
             
             // Deduplicate by mainServiceJourneyId: keep the one that arrives earliest
@@ -491,10 +513,15 @@ fileprivate struct TripLeg: Codable {
     let distance: Double?
     let expectedStartTime: Date?
     let expectedEndTime: Date?
+    let pointsOnLink: TripPointsOnLink?
     let line: TripLine?
     let serviceJourney: TripServiceJourney?
     let fromPlace: TripPlace?
     let toPlace: TripPlace?
+}
+
+fileprivate struct TripPointsOnLink: Codable {
+    let points: String
 }
 
 fileprivate struct TripPlace: Codable {

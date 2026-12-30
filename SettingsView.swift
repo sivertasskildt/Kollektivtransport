@@ -25,7 +25,10 @@ struct SettingsView: View {
                     .pickerStyle(.inline)
                 }
                 
-                Section(header: Text(L10n.Settings.safetyMargin)) {
+                Section(
+                    header: Text(L10n.Settings.safetyMargin),
+                    footer: Text(L10n.Settings.safetyMarginFooter)
+                ) {
                     Picker(L10n.Settings.timeBeforeDeparture, selection: $userSettings.safetyMargin) {
                         Text(L10n.Settings.margin0).tag(0.0)
                         Text(L10n.Settings.margin20).tag(20.0)

@@ -190,13 +190,10 @@ struct TransitMapView: View {
             .onAppear {
                 viewModel.configureRouter(transitRouter)
                 locationManager.requestAuthorization()
-            }
-            .task {
-                guard !hasPresentedInitialSheet else { return }
-                try? await Task.sleep(for: .milliseconds(350))
-                guard !Task.isCancelled else { return }
-                hasPresentedInitialSheet = true
-                viewModel.showItinerarySheet = true
+                if !hasPresentedInitialSheet {
+                    hasPresentedInitialSheet = true
+                    viewModel.showItinerarySheet = true
+                }
             }
             
             // Flytende kartkontroller over bunnpanelet
@@ -307,12 +304,15 @@ struct TransitMapView: View {
             }
         }
         .sheet(isPresented: $viewModel.showItinerarySheet) {
-            ItineraryListView(
-                itinerary: viewModel.itinerary,
-                totalDurationMinutes: viewModel.totalDurationMinutes,
-                isLoading: viewModel.isLoading
+            ActiveJourneySheetContent(
+                viewModel: viewModel,
+                onRetry: {
+                    Task {
+                        await refreshCurrentRoute()
+                    }
+                }
             )
-            .presentationDetents([.height(120), .medium, .large])
+            .presentationDetents([.height(165), .medium, .large])
             .presentationBackground(.regularMaterial)
             .presentationBackgroundInteraction(.enabled(upThrough: .medium))
             .interactiveDismissDisabled()
@@ -339,40 +339,107 @@ struct TransitMapView: View {
     }
 }
 
-// MARK: - Itinerary List View
-struct ItineraryListView: View {
-    let itinerary: [ItineraryLeg]
-    let totalDurationMinutes: Int?
-    let isLoading: Bool
+// MARK: - Active Journey Sheet Content (shared by TripPlannerView & TransitMapView)
+
+struct ActiveJourneySheetContent: View {
+    @ObservedObject var viewModel: TransitMapViewModel
+    let onRetry: () -> Void
     
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Header
-            HStack {
-                Text(L10n.Map.itinerary)
-                    .font(.headline)
-                    .padding()
-                    .accessibilityAddTraits(.isHeader)
-                
-                Spacer()
-                
-                if let totalDurationMinutes {
-                    Text(L10n.Map.totalMinutes(totalDurationMinutes))
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .padding(.trailing)
+            // Glanceable compact header (visible in .height(165) detent)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(viewModel.primaryActionTitle ?? L10n.Map.itinerary)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .accessibilityAddTraits(.isHeader)
+                    
+                    Spacer(minLength: 4)
+                    
+                    if viewModel.isLoading {
+                        ProgressView()
+                            .accessibilityLabel(L10n.A11y.loadingItinerary)
+                    } else if let departure = viewModel.firstDepartureTime {
+                        TimelineView(.periodic(from: .now, by: 15)) { context in
+                            let mins = Int(ceil(departure.timeIntervalSince(context.date) / 60))
+                            let isDeparted = mins < 0
+                            let isUrgent = !isDeparted && mins <= 3
+                            Text(isDeparted ? L10n.Map.departedBadge : L10n.Map.departsInMinutes(mins))
+                                .font(.caption.bold())
+                                .foregroundStyle(isDeparted ? Color.red : (isUrgent ? Color.orange : Color.primary))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    (isDeparted ? Color.red : (isUrgent ? Color.orange : Color.primary))
+                                        .opacity(isDeparted || isUrgent ? 0.14 : 0.08),
+                                    in: Capsule()
+                                )
+                        }
+                    }
                 }
                 
-                if isLoading {
-                    ProgressView()
-                        .padding(.trailing)
-                        .accessibilityLabel(L10n.A11y.loadingItinerary)
+                if let comparison = viewModel.comparison {
+                    HStack(spacing: 8) {
+                        if comparison.savedWaitMinutes > 0 {
+                            Label(L10n.Map.savedWaitBadge(comparison.savedWaitMinutes), systemImage: "figure.walk")
+                                .font(.caption.bold())
+                                .foregroundStyle(.green)
+                        } else if comparison.savedArrivalMinutes > 0 {
+                            Label(L10n.Map.earlierArrivalBadge(comparison.savedArrivalMinutes), systemImage: "bolt.fill")
+                                .font(.caption.bold())
+                                .foregroundStyle(.green)
+                        }
+                        
+                        if let arrival = viewModel.arrivalTime {
+                            Text(L10n.TripPlanner.arrivesAt(arrival.formatted(date: .omitted, time: .shortened)))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        
+                        if let total = viewModel.totalDurationMinutes {
+                            Text("· \(L10n.TripPlanner.durationMinutes(total))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .lineLimit(1)
                 }
             }
+            .padding(.horizontal)
+            .padding(.top, 20)
+            .padding(.bottom, 12)
             
             Divider()
             
-            if itinerary.isEmpty && !isLoading {
+            if let error = viewModel.errorMessage {
+                VStack(spacing: 12) {
+                    Spacer()
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.orange)
+                    Text(error)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.center)
+                    Button(action: onRetry) {
+                        Label(L10n.Map.retry, systemImage: "arrow.clockwise")
+                            .font(.subheadline.bold())
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Spacer()
+                }
+                .padding(.horizontal)
+                .frame(maxWidth: .infinity)
+            } else if viewModel.isLoading && viewModel.itinerary.isEmpty {
+                VStack {
+                    Spacer()
+                    ProgressView(L10n.Map.calculatingRoute)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            } else if viewModel.itinerary.isEmpty {
                 ContentUnavailableView(
                     L10n.Map.noItinerary,
                     systemImage: "map",
@@ -380,8 +447,12 @@ struct ItineraryListView: View {
                 )
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 24) {
-                        ForEach(itinerary) { leg in
+                    VStack(alignment: .leading, spacing: 20) {
+                        if let comparison = viewModel.comparison {
+                            ActiveTransferComparisonCard(comparison: comparison)
+                        }
+                        
+                        ForEach(viewModel.itinerary) { leg in
                             ItineraryLegView(leg: leg)
                         }
                     }
@@ -389,6 +460,70 @@ struct ItineraryListView: View {
                 }
             }
         }
+    }
+}
+
+private struct ActiveTransferComparisonCard: View {
+    let comparison: JourneyComparison
+    
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: comparison.hasImprovement ? "figure.walk.motion" : "checkmark.circle.fill")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(comparison.hasImprovement ? Color.green : Color.blue)
+                
+                Text(comparison.hasImprovement ? L10n.Map.comparisonTitleActive : L10n.Map.comparisonTitleOptimal)
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.primary)
+            }
+            
+            if !comparison.skippedLegDescriptions.isEmpty {
+                Text(L10n.Map.skippedLegsLabel(comparison.skippedLegDescriptions))
+                    .font(.caption.bold())
+                    .foregroundStyle(.green)
+            }
+            
+            HStack(spacing: 12) {
+                comparisonColumn(
+                    title: "Vanlig",
+                    walkMinutes: comparison.baselineWalkMinutes,
+                    waitMinutes: comparison.baselineWaitMinutes,
+                    accent: .secondary
+                )
+                
+                Divider()
+                    .frame(height: 36)
+                
+                comparisonColumn(
+                    title: "Aktiv Overgang",
+                    walkMinutes: comparison.activeWalkMinutes,
+                    waitMinutes: comparison.activeWaitMinutes,
+                    accent: comparison.hasImprovement ? .green : .blue
+                )
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(comparison.hasImprovement ? Color.green.opacity(0.10) : Color.blue.opacity(0.08))
+        )
+    }
+    
+    private func comparisonColumn(title: String, walkMinutes: Int, waitMinutes: Int, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2.bold())
+                .foregroundStyle(accent)
+            Text("\(walkMinutes) min gange")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+            Text("\(waitMinutes) min venting")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -465,7 +600,12 @@ struct ItineraryLegView: View {
                             .padding(.top, 4)
                             .padding(.bottom, leg.missedSafetyMargin ? 2 : 6)
                         
-                        if leg.missedSafetyMargin {
+                        if leg.isAlreadyDeparted {
+                            Label(L10n.Map.alreadyDepartedWarning, systemImage: "xmark.octagon.fill")
+                                .font(.caption.weight(.medium))
+                                .foregroundColor(.red)
+                                .padding(.bottom, 6)
+                        } else if leg.missedSafetyMargin {
                             Label(L10n.Map.tightMarginWarning, systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption)
                                 .foregroundColor(.orange)

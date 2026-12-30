@@ -46,8 +46,12 @@ public final class ActiveRouter: ActiveRoutingProtocol, Sendable {
         
         let now = startTime
         
+        func boardingDeadline(for stop: TransitStop) -> Date {
+            max(stop.expectedArrivalTime, stop.expectedDepartureTime ?? stop.expectedArrivalTime)
+        }
+        
         func canReach(_ stop: TransitStop, walkTime: TimeInterval) -> Bool {
-            now.addingTimeInterval(walkTime + safetyMargin) <= stop.expectedArrivalTime
+            now.addingTimeInterval(walkTime + safetyMargin) <= boardingDeadline(for: stop)
         }
         
         func canReachHeuristically(_ stop: TransitStop, detourFactor: Double) -> Bool {
@@ -62,7 +66,7 @@ public final class ActiveRouter: ActiveRoutingProtocol, Sendable {
             .filter {
                 $0.forBoarding &&
                 !$0.isCancelled &&
-                $0.expectedArrivalTime > now &&
+                boardingDeadline(for: $0) > now &&
                 canReachHeuristically($0, detourFactor: pruningDetourFactor)
             }
             .reversed()

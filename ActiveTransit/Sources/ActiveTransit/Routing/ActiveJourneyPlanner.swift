@@ -87,6 +87,42 @@ public struct PlannedWalkStep: Equatable, Hashable, Sendable, Identifiable {
     }
 }
 
+/// Comparison between Entur's baseline plan and the Active Transfer plan.
+public struct JourneyComparison: Equatable, Hashable, Sendable {
+    public let baselineWalkMinutes: Int
+    public let baselineWaitMinutes: Int
+    public let activeWalkMinutes: Int
+    public let activeWaitMinutes: Int
+    public let savedWaitMinutes: Int
+    public let savedArrivalMinutes: Int
+    public let skippedStopsCount: Int
+    public let skippedLegDescriptions: [String]
+    
+    public var hasImprovement: Bool {
+        savedWaitMinutes > 0 || savedArrivalMinutes > 0 || skippedStopsCount > 0 || !skippedLegDescriptions.isEmpty
+    }
+    
+    public init(
+        baselineWalkMinutes: Int,
+        baselineWaitMinutes: Int,
+        activeWalkMinutes: Int,
+        activeWaitMinutes: Int,
+        savedWaitMinutes: Int,
+        savedArrivalMinutes: Int = 0,
+        skippedStopsCount: Int,
+        skippedLegDescriptions: [String]
+    ) {
+        self.baselineWalkMinutes = baselineWalkMinutes
+        self.baselineWaitMinutes = baselineWaitMinutes
+        self.activeWalkMinutes = activeWalkMinutes
+        self.activeWaitMinutes = activeWaitMinutes
+        self.savedWaitMinutes = savedWaitMinutes
+        self.savedArrivalMinutes = savedArrivalMinutes
+        self.skippedStopsCount = skippedStopsCount
+        self.skippedLegDescriptions = skippedLegDescriptions
+    }
+}
+
 /// A planned transit leg within an active journey.
 public struct PlannedTransitStep: Equatable, Hashable, Sendable, Identifiable {
     public let id: String
@@ -98,11 +134,15 @@ public struct PlannedTransitStep: Equatable, Hashable, Sendable, Identifiable {
     public let boardingStop: TransitStop
     public let alightingStop: TransitStop
     public let stops: [TransitStop]
+    /// Detailed road/rail coordinates decoded from Entur's `pointsOnLink` (sliced to actual boarding..alighting),
+    /// falling back to stop coordinates when no encoded polyline is present.
+    public let routeCoordinates: [PlannedCoordinate]
     public let skippedStopsCount: Int
     public let isActiveTransfer: Bool
     public let transferStationName: String?
     public let waitTimeMinutes: Int?
     public let missedSafetyMargin: Bool
+    public let isAlreadyDeparted: Bool
     
     public init(
         id: String,
@@ -114,11 +154,13 @@ public struct PlannedTransitStep: Equatable, Hashable, Sendable, Identifiable {
         boardingStop: TransitStop,
         alightingStop: TransitStop,
         stops: [TransitStop],
+        routeCoordinates: [PlannedCoordinate] = [],
         skippedStopsCount: Int,
         isActiveTransfer: Bool,
         transferStationName: String?,
         waitTimeMinutes: Int?,
-        missedSafetyMargin: Bool
+        missedSafetyMargin: Bool,
+        isAlreadyDeparted: Bool = false
     ) {
         self.id = id
         self.legIndex = legIndex
@@ -129,11 +171,13 @@ public struct PlannedTransitStep: Equatable, Hashable, Sendable, Identifiable {
         self.boardingStop = boardingStop
         self.alightingStop = alightingStop
         self.stops = stops
+        self.routeCoordinates = routeCoordinates.isEmpty ? stops.map { PlannedCoordinate($0.coordinate) } : routeCoordinates
         self.skippedStopsCount = skippedStopsCount
         self.isActiveTransfer = isActiveTransfer
         self.transferStationName = transferStationName
         self.waitTimeMinutes = waitTimeMinutes
         self.missedSafetyMargin = missedSafetyMargin
+        self.isAlreadyDeparted = isAlreadyDeparted
     }
 }
 
@@ -181,6 +225,7 @@ public struct PlannedJourney: Equatable, Hashable, Sendable {
     public let allDisplayedStops: [TransitStop]
     public let transitPolylines: [[PlannedCoordinate]]
     public let finalAlightingStop: TransitStop?
+    public let comparison: JourneyComparison?
     
     public init(
         steps: [PlannedStep],
@@ -191,7 +236,8 @@ public struct PlannedJourney: Equatable, Hashable, Sendable {
         transferStops: [TransitStop],
         allDisplayedStops: [TransitStop],
         transitPolylines: [[PlannedCoordinate]],
-        finalAlightingStop: TransitStop?
+        finalAlightingStop: TransitStop?,
+        comparison: JourneyComparison? = nil
     ) {
         self.steps = steps
         self.totalStartTime = totalStartTime
@@ -202,6 +248,7 @@ public struct PlannedJourney: Equatable, Hashable, Sendable {
         self.allDisplayedStops = allDisplayedStops
         self.transitPolylines = transitPolylines
         self.finalAlightingStop = finalAlightingStop
+        self.comparison = comparison
     }
 }
 
@@ -211,6 +258,8 @@ public struct ActiveJourneyPlanner: Sendable {
     /// morning departure), anchor walking calculations to `trip.expectedStartTime` instead of "now"
     /// so we don't suggest multi-hour overnight walks.
     public static let maxImminentWaitWindow: TimeInterval = 30 * 60
+    /// Maximum walking duration allowed when skipping an intermediate transit leg to walk directly to the next leg.
+    public static let maxLegSkipWalkDuration: TimeInterval = 25 * 60
     
     private let router: ActiveRoutingProtocol
     private let conservativeDetourFactor: Double = 1.4
@@ -305,6 +354,9 @@ public struct ActiveJourneyPlanner: Sendable {
         var transferStops: [TransitStop] = []
         var allStopsForDisplay: [TransitStop] = []
         var transitPolylines: [[PlannedCoordinate]] = []
+        var skippedLegDescriptions: [String] = []
+        var totalSkippedStopsCount = 0
+        var hasSkippedLegForNextWalk = false
         
         for (index, leg) in legs.enumerated() {
             let isLastLeg = index == legs.count - 1
@@ -359,18 +411,58 @@ public struct ActiveJourneyPlanner: Sendable {
                 }
             } else if !isLastLeg {
                 let legEndStop = fetchedStops[endIndex]
+                let legEndDeadline = Self.boardingDeadline(for: legEndStop)
                 let lowerBound = Self.straightLineDistance(from: currentPhysicalCoord, to: legEndStop.coordinate) / safeSpeed
-                if currentPhysicalTime.addingTimeInterval(lowerBound + safetyMargin) <= legEndStop.expectedArrivalTime {
+                if currentPhysicalTime.addingTimeInterval(lowerBound + safetyMargin) <= legEndDeadline {
                     let walk = await measureWalk(
                         from: currentPhysicalCoord,
                         to: legEndStop.coordinate,
                         speed: safeSpeed,
                         provider: preciseWalkDistanceProvider
                     )
-                    if currentPhysicalTime.addingTimeInterval(walk.duration + safetyMargin) <= legEndStop.expectedArrivalTime {
+                    if walk.duration <= Self.maxLegSkipWalkDuration &&
+                        currentPhysicalTime.addingTimeInterval(walk.duration + safetyMargin) <= legEndDeadline {
                         // Skip this entire leg; keep physical position and time unchanged
                         // so the next leg plans walking directly from here.
+                        skippedLegDescriptions.append(leg.displayNameWithMode)
+                        hasSkippedLegForNextWalk = true
                         continue
+                    }
+                }
+                
+                // KEY ACTIVE TRANSFER FIX (generalized):
+                // Check whether the user can skip the entire current leg and walk directly to
+                // ANY valid boarding stop on the next leg (not only its first stop!) within maxLegSkipWalkDuration.
+                let nextCandidates = Self.resolveNextLegBoardingCandidates(legs: legs, stopsByLeg: stopsByLeg, after: index)
+                if !nextCandidates.isEmpty {
+                    let preciseTimeProviderForSkip: PreciseWalkTimeProvider? = preciseWalkDistanceProvider.map { provider in
+                        let closure: PreciseWalkTimeProvider = { location, stop in
+                            let distance = try await provider(location.coordinate, stop.coordinate)
+                            return distance / safeSpeed
+                        }
+                        return closure
+                    }
+                    if let reachableNextStop = try? await router.calculateOptimalStop(
+                        currentPosition: CLLocation(latitude: currentPhysicalCoord.latitude, longitude: currentPhysicalCoord.longitude),
+                        startTime: currentPhysicalTime,
+                        stops: nextCandidates,
+                        walkingSpeed: safeSpeed,
+                        safetyMargin: safetyMargin,
+                        preciseWalkTimeProvider: preciseTimeProviderForSkip
+                    ) {
+                        let walkToNext = await measureWalk(
+                            from: currentPhysicalCoord,
+                            to: reachableNextStop.coordinate,
+                            speed: safeSpeed,
+                            provider: preciseWalkDistanceProvider
+                        )
+                        let nextDeadline = Self.boardingDeadline(for: reachableNextStop)
+                        if walkToNext.duration <= Self.maxLegSkipWalkDuration &&
+                            currentPhysicalTime.addingTimeInterval(walkToNext.duration + safetyMargin) <= nextDeadline {
+                            skippedLegDescriptions.append(leg.displayNameWithMode)
+                            hasSkippedLegForNextWalk = true
+                            continue
+                        }
                     }
                 }
             }
@@ -411,11 +503,16 @@ public struct ActiveJourneyPlanner: Sendable {
             }
             
             let skippedStopsCount = max(0, boardingIndex - originalStartIndex)
-            let isActiveTransfer = skippedStopsCount > 0
+            let skippedPreviousLeg = hasSkippedLegForNextWalk
+            let isActiveTransfer = skippedStopsCount > 0 || skippedPreviousLeg
+            hasSkippedLegForNextWalk = false
+            totalSkippedStopsCount += skippedStopsCount
             
             let originalBoardingStop = fetchedStops[originalStartIndex]
             let boardingStop = fetchedStops[boardingIndex]
             let alightingStop = fetchedStops[endIndex]
+            let boardingDeadline = Self.boardingDeadline(for: boardingStop)
+            let isAlreadyDeparted = boardingDeadline < currentPhysicalTime
             
             let walk = await measureWalk(
                 from: currentPhysicalCoord,
@@ -423,20 +520,24 @@ public struct ActiveJourneyPlanner: Sendable {
                 speed: safeSpeed,
                 provider: preciseWalkDistanceProvider
             )
+            let waitForThisLeg = max(0, boardingDeadline.timeIntervalSince(currentPhysicalTime) - walk.duration)
             
             let savedWaitMinutes: Int?
-            if isActiveTransfer {
+            if skippedPreviousLeg {
+                let baselineWait = trip.totalBaselineWaitSeconds(from: effectiveStartTime)
+                savedWaitMinutes = max(0, Int(round(max(0, baselineWait - waitForThisLeg) / 60)))
+            } else if skippedStopsCount > 0 {
                 let origDist = Self.straightLineDistance(from: currentPhysicalCoord, to: originalBoardingStop.coordinate)
                 let origWalkEstimate = origDist < minimumTransferWalkMeters ? 0 : (origDist * conservativeDetourFactor) / safeSpeed
-                let waitAtOriginal = max(0, originalBoardingStop.expectedArrivalTime.timeIntervalSince(currentPhysicalTime) - origWalkEstimate)
-                let waitAtOptimal = max(0, boardingStop.expectedArrivalTime.timeIntervalSince(currentPhysicalTime) - walk.duration)
-                savedWaitMinutes = max(0, Int(round((waitAtOriginal - waitAtOptimal) / 60)))
+                let origDeadline = Self.boardingDeadline(for: originalBoardingStop)
+                let waitAtOriginal = max(0, origDeadline.timeIntervalSince(currentPhysicalTime) - origWalkEstimate)
+                savedWaitMinutes = max(0, Int(round((waitAtOriginal - waitForThisLeg) / 60)))
             } else {
                 savedWaitMinutes = nil
             }
             
             let waitTimeMinutes: Int? = previousAlightingStop.map { _ in
-                max(0, Int(round(boardingStop.expectedArrivalTime.timeIntervalSince(currentPhysicalTime) / 60)))
+                max(0, Int(round(boardingDeadline.timeIntervalSince(currentPhysicalTime) / 60)))
             }
             
             if let prev = previousAlightingStop {
@@ -481,21 +582,36 @@ public struct ActiveJourneyPlanner: Sendable {
             }
             
             let legStops = Array(fetchedStops[boardingIndex...endIndex])
+            let decodedLegPolyline: [PlannedCoordinate]
+            if let encoded = leg.encodedPolyline,
+               let sliced = PolylineDecoder.sliceFromBoarding(
+                   PolylineDecoder.decode(encoded),
+                   boarding: PlannedCoordinate(boardingStop.coordinate),
+                   alighting: PlannedCoordinate(alightingStop.coordinate),
+                   isOriginalBoarding: boardingIndex == originalStartIndex
+               ) {
+                decodedLegPolyline = sliced
+            } else {
+                decodedLegPolyline = legStops.map { PlannedCoordinate($0.coordinate) }
+            }
+            
             steps.append(.transit(PlannedTransitStep(
                 id: "transit-\(index)-\(leg.serviceJourneyId)",
                 legIndex: index,
                 serviceJourneyId: leg.serviceJourneyId,
                 mode: leg.mode,
-                lineDescription: leg.description,
+                lineDescription: leg.displayNameWithMode,
                 originalBoardingStop: originalBoardingStop,
                 boardingStop: boardingStop,
                 alightingStop: alightingStop,
                 stops: legStops,
+                routeCoordinates: decodedLegPolyline,
                 skippedStopsCount: skippedStopsCount,
                 isActiveTransfer: isActiveTransfer,
                 transferStationName: previousAlightingStop?.name,
                 waitTimeMinutes: waitTimeMinutes,
-                missedSafetyMargin: missedSafetyMargin
+                missedSafetyMargin: missedSafetyMargin,
+                isAlreadyDeparted: isAlreadyDeparted
             )))
             
             if isActiveTransfer {
@@ -505,7 +621,7 @@ public struct ActiveJourneyPlanner: Sendable {
             }
             
             allStopsForDisplay.append(contentsOf: legStops)
-            transitPolylines.append(legStops.map { PlannedCoordinate($0.coordinate) })
+            transitPolylines.append(decodedLegPolyline)
             
             currentPhysicalCoord = alightingStop.coordinate
             currentPhysicalName = alightingStop.name
@@ -587,16 +703,51 @@ public struct ActiveJourneyPlanner: Sendable {
         let dedupedTransfers = Self.dedupeByCallKey(transferStops.filter { !activeKeys.contains($0.callKey) })
         let dedupedDisplayed = Self.dedupeByCallKey(allStopsForDisplay)
         
+        let totalStartTime = steps.first?.startTime ?? effectiveStartTime
+        let totalEndTime = steps.last?.endTime ?? trip.expectedEndTime
+        
+        // Derive active walk & wait totals directly from the final steps list so truncation/skipping is always exact.
+        var derivedActiveWalkSeconds: TimeInterval = 0
+        var derivedActiveWaitSeconds: TimeInterval = 0
+        var cursorTime = effectiveStartTime
+        for step in steps {
+            switch step {
+            case .walk(let walk):
+                derivedActiveWalkSeconds += walk.durationSeconds
+                cursorTime = walk.arrivalTime
+            case .transit(let transit):
+                let deadline = Self.boardingDeadline(for: transit.boardingStop)
+                derivedActiveWaitSeconds += max(0, deadline.timeIntervalSince(cursorTime))
+                cursorTime = transit.alightingStop.expectedArrivalTime
+            }
+        }
+        
+        let baselineWalkSeconds = trip.walkDurationSeconds ?? derivedActiveWalkSeconds
+        let baselineWaitSeconds = trip.totalBaselineWaitSeconds(from: effectiveStartTime)
+        let savedWaitSeconds = max(0, baselineWaitSeconds - derivedActiveWaitSeconds)
+        let savedArrivalSeconds = max(0, trip.expectedEndTime.timeIntervalSince(totalEndTime))
+        let comparison = JourneyComparison(
+            baselineWalkMinutes: max(0, Int(round(baselineWalkSeconds / 60))),
+            baselineWaitMinutes: max(0, Int(round(baselineWaitSeconds / 60))),
+            activeWalkMinutes: max(0, Int(round(derivedActiveWalkSeconds / 60))),
+            activeWaitMinutes: max(0, Int(round(derivedActiveWaitSeconds / 60))),
+            savedWaitMinutes: max(0, Int(round(savedWaitSeconds / 60))),
+            savedArrivalMinutes: max(0, Int(round(savedArrivalSeconds / 60))),
+            skippedStopsCount: totalSkippedStopsCount,
+            skippedLegDescriptions: skippedLegDescriptions
+        )
+        
         return PlannedJourney(
             steps: steps,
-            totalStartTime: steps.first?.startTime ?? effectiveStartTime,
-            totalEndTime: steps.last?.endTime ?? trip.expectedEndTime,
+            totalStartTime: totalStartTime,
+            totalEndTime: totalEndTime,
             activeTransferStops: dedupedActive,
             regularBoardingStops: dedupedRegular,
             transferStops: dedupedTransfers,
             allDisplayedStops: dedupedDisplayed,
             transitPolylines: transitPolylines,
-            finalAlightingStop: finalAlightingStop
+            finalAlightingStop: finalAlightingStop,
+            comparison: comparison
         )
     }
     
@@ -685,5 +836,25 @@ public struct ActiveJourneyPlanner: Sendable {
             result.append(stop)
         }
         return result
+    }
+    
+    private static func boardingDeadline(for stop: TransitStop) -> Date {
+        max(stop.expectedArrivalTime, stop.expectedDepartureTime ?? stop.expectedArrivalTime)
+    }
+    
+    private static func resolveNextLegBoardingCandidates(
+        legs: [TransitLeg],
+        stopsByLeg: [[TransitStop]],
+        after index: Int
+    ) -> [TransitStop] {
+        let nextIndex = index + 1
+        guard nextIndex < legs.count, nextIndex < stopsByLeg.count else { return [] }
+        let nextStops = stopsByLeg[nextIndex]
+        guard !nextStops.isEmpty else { return [] }
+        let nextLeg = legs[nextIndex]
+        let startIdx = findStartIndex(in: nextStops, for: nextLeg)
+        let endIdx = findEndIndex(in: nextStops, from: startIdx, for: nextLeg)
+        guard startIdx < endIdx else { return [] }
+        return Array(nextStops[startIdx..<endIdx])
     }
 }

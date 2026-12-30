@@ -33,6 +33,7 @@ struct ItineraryLeg: Identifiable {
     let savedWaitMinutes: Int?
     let isActiveTransfer: Bool
     let missedSafetyMargin: Bool
+    let isAlreadyDeparted: Bool
     
     init(
         legIndex: Int,
@@ -50,7 +51,8 @@ struct ItineraryLeg: Identifiable {
         walkDurationMinutes: Int? = nil,
         savedWaitMinutes: Int? = nil,
         isActiveTransfer: Bool = false,
-        missedSafetyMargin: Bool = false
+        missedSafetyMargin: Bool = false,
+        isAlreadyDeparted: Bool = false
     ) {
         self.legIndex = legIndex
         self.mode = mode
@@ -68,6 +70,7 @@ struct ItineraryLeg: Identifiable {
         self.savedWaitMinutes = savedWaitMinutes
         self.isActiveTransfer = isActiveTransfer
         self.missedSafetyMargin = missedSafetyMargin
+        self.isAlreadyDeparted = isAlreadyDeparted
     }
 }
 

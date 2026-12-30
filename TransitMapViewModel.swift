@@ -78,6 +78,10 @@ final class TransitMapViewModel: ObservableObject {
     @Published var isLoading = false
     @Published var totalDurationMinutes: Int?
     @Published var activeTransferCount: Int = 0
+    @Published var comparison: JourneyComparison?
+    @Published var firstDepartureTime: Date?
+    @Published var primaryActionTitle: String?
+    @Published var arrivalTime: Date?
     @Published var isShowingWholeJourney = false
     
     var hasFetchedRoute = false
@@ -93,6 +97,53 @@ final class TransitMapViewModel: ObservableObject {
     
     func configureRouter(_ router: ActiveTransitRouter) {
         self.router = router
+    }
+    
+    func reset() {
+        hasFetchedRoute = false
+        isLoading = false
+        errorMessage = nil
+        displayActiveTransferStops = []
+        displayRegularBoardingStops = []
+        displayTransferStops = []
+        displayRegularStops = []
+        finalDestinationStop = nil
+        itinerary = []
+        walkingRoutes = []
+        transitPolylines = []
+        totalDurationMinutes = nil
+        activeTransferCount = 0
+        comparison = nil
+        firstDepartureTime = nil
+        primaryActionTitle = nil
+        arrivalTime = nil
+        isShowingWholeJourney = false
+        activeWalkRegion = nil
+        wholeJourneyRegion = nil
+    }
+    
+    /// Decodes `encodedPolyline` from each transit leg in a trip for instant map preview without extra API calls.
+    static func previewSegments(for trip: TransitTrip) -> [TransitPolylineSegment] {
+        trip.transitLegs.compactMap { leg in
+            guard let encoded = leg.encodedPolyline else { return nil }
+            let coords = PolylineDecoder.decode(encoded).map(\.clCoordinate)
+            guard coords.count >= 2 else { return nil }
+            return TransitPolylineSegment(coordinates: coords, mode: leg.mode)
+        }
+    }
+    
+    static func regionFittingPreview(
+        start: CLLocationCoordinate2D?,
+        destination: CLLocationCoordinate2D?,
+        segments: [TransitPolylineSegment]
+    ) -> MKCoordinateRegion? {
+        var coords: [CLLocationCoordinate2D] = []
+        if let start { coords.append(start) }
+        if let destination { coords.append(destination) }
+        for seg in segments {
+            coords.append(contentsOf: seg.coordinates)
+        }
+        return regionFitting(coordinates: coords, bottomOffsetFraction: 0.16)
     }
     
     /// Resets the fetch state so the route can be re-fetched.
@@ -290,10 +341,11 @@ final class TransitMapViewModel: ObservableObject {
                         walkDurationMinutes: nil,
                         savedWaitMinutes: nil,
                         isActiveTransfer: transit.isActiveTransfer,
-                        missedSafetyMargin: transit.missedSafetyMargin
+                        missedSafetyMargin: transit.missedSafetyMargin,
+                        isAlreadyDeparted: transit.isAlreadyDeparted
                     ))
                     
-                    let coords = transit.stops.map(\.coordinate)
+                    let coords = transit.routeCoordinates.map(\.clCoordinate)
                     allJourneyCoordinates.append(contentsOf: coords)
                     if coords.count >= 2 {
                         newTransitPolylines.append(TransitPolylineSegment(
@@ -319,9 +371,35 @@ final class TransitMapViewModel: ObservableObject {
             self.finalDestinationStop = journey.finalAlightingStop
             self.totalDurationMinutes = max(1, Int(round(journey.totalEndTime.timeIntervalSince(journey.totalStartTime) / 60)))
             self.activeTransferCount = journey.activeTransferStops.count
+            self.comparison = journey.comparison
+            self.arrivalTime = journey.totalEndTime
+            self.firstDepartureTime = journey.steps.compactMap { step -> Date? in
+                if case .transit(let t) = step {
+                    return max(t.boardingStop.expectedArrivalTime, t.boardingStop.expectedDepartureTime ?? t.boardingStop.expectedArrivalTime)
+                }
+                return nil
+            }.first
             
-            self.activeWalkRegion = firstWalkCoordinates.flatMap { Self.regionFitting(coordinates: $0) }
-            self.wholeJourneyRegion = Self.regionFitting(coordinates: allJourneyCoordinates)
+            // Compute crisp one-line headline for the compact bottom sheet detent.
+            let firstWalkStep = journey.steps.compactMap { step -> PlannedWalkStep? in
+                if case .walk(let w) = step { return w }
+                return nil
+            }.first
+            if let firstWalkStep {
+                let walkMinutes = max(1, Int(round(firstWalkStep.durationSeconds / 60)))
+                if let skippedLegs = journey.comparison?.skippedLegDescriptions, !skippedLegs.isEmpty {
+                    self.primaryActionTitle = L10n.Map.actionSkipAndWalk(legs: skippedLegs, stopName: firstWalkStep.toName)
+                } else if firstWalkStep.kind == .walkEntireJourney {
+                    self.primaryActionTitle = L10n.Map.actionWalkEntire(minutes: walkMinutes)
+                } else {
+                    self.primaryActionTitle = L10n.Map.actionWalkTo(minutes: walkMinutes, stopName: firstWalkStep.toName)
+                }
+            } else {
+                self.primaryActionTitle = nil
+            }
+            
+            self.activeWalkRegion = firstWalkCoordinates.flatMap { Self.regionFitting(coordinates: $0, bottomOffsetFraction: 0.16) }
+            self.wholeJourneyRegion = Self.regionFitting(coordinates: allJourneyCoordinates, bottomOffsetFraction: 0.16)
             
             if self.activeWalkRegion != nil {
                 fitActiveWalk()
@@ -349,7 +427,10 @@ final class TransitMapViewModel: ObservableObject {
         return coords
     }
     
-    private static func regionFitting(coordinates: [CLLocationCoordinate2D]) -> MKCoordinateRegion? {
+    private static func regionFitting(
+        coordinates: [CLLocationCoordinate2D],
+        bottomOffsetFraction: Double = 0.0
+    ) -> MKCoordinateRegion? {
         let valid = coordinates.filter(CLLocationCoordinate2DIsValid)
         guard !valid.isEmpty else { return nil }
         
@@ -365,18 +446,19 @@ final class TransitMapViewModel: ObservableObject {
             maxLon = max(maxLon, coord.longitude)
         }
         
-        let centerLat = (minLat + maxLat) / 2
-        let centerLon = (minLon + maxLon) / 2
-        let center = CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon)
-        
         let paddingFactor = 1.4
         let minSpanMeters = 600.0
+        let rawCenterLat = (minLat + maxLat) / 2
+        let centerLon = (minLon + maxLon) / 2
         let minLatDelta = minSpanMeters / 111_000.0
-        let cosLat = max(0.01, cos(centerLat * .pi / 180.0))
+        let cosLat = max(0.01, cos(rawCenterLat * .pi / 180.0))
         let minLonDelta = minSpanMeters / (111_000.0 * cosLat)
         
         let latDelta = max((maxLat - minLat) * paddingFactor, minLatDelta)
         let lonDelta = max((maxLon - minLon) * paddingFactor, minLonDelta)
+        // Shift camera center slightly south so the route sits nicely above the bottom sheet.
+        let centerLat = rawCenterLat - latDelta * bottomOffsetFraction
+        let center = CLLocationCoordinate2D(latitude: centerLat, longitude: centerLon)
         
         return MKCoordinateRegion(
             center: center,
